@@ -316,7 +316,11 @@ export default {
 
 			return options.map((item) => {
 				if (nameCounts[item.displayName] > 1 && !item.desc) {
-					return { ...item, desc: item.shareWithDisplayNameUnique }
+					const address = item.shareWithDisplayNameUnique
+					const needsServer = item.server && options.some((other) => other.displayName === item.displayName
+						&& other.shareWithDisplayNameUnique === address
+						&& other.server !== item.server)
+					return { ...item, desc: needsServer ? `${t('files_sharing', 'on {server}', { server: item.server })} (${address})` : address }
 				}
 				return item
 			})
@@ -529,6 +533,7 @@ export default {
 			return {
 				shareWith: result.value.shareWith,
 				shareType: result.value.shareType,
+				server: result.value.server,
 				user: result.uuid || result.value.shareWith,
 				isNoUser: result.value.shareType !== ShareType.User,
 				displayName,
