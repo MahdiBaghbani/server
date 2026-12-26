@@ -13,18 +13,26 @@
 		<NcSelect
 			ref="select"
 			v-model="value"
-			:input-id="shareInputId"
+			:inputId="shareInputId"
 			class="sharing-search__input"
 			:disabled="!canReshare"
 			:loading="loading"
 			:filterable="false"
 			:placeholder="inputPlaceholder"
-			:clear-search-on-blur="() => false"
-			:user-select="true"
+			:clearSearchOnBlur="() => false"
+			label="displayName"
 			:options="options"
-			:label-outside="true"
+			:labelOutside="true"
 			@search="asyncFind"
 			@option:selected="onSelected">
+			<template #option="option">
+				<NcListItemIcon
+					v-bind="option"
+					:name="option.displayName"
+					:subname="option.desc || option.subname"
+					:iconName="option.iconTitle"
+					:search="query" />
+			</template>
 			<template #no-options="{ search }">
 				{{ search ? noResultText : placeholder }}
 			</template>
@@ -39,6 +47,7 @@ import { getCapabilities } from '@nextcloud/capabilities'
 import { generateOcsUrl } from '@nextcloud/router'
 import { ShareType } from '@nextcloud/sharing'
 import debounce from 'debounce'
+import NcListItemIcon from '@nextcloud/vue/components/NcListItemIcon'
 import NcSelect from '@nextcloud/vue/components/NcSelect'
 import ShareDetails from '../mixins/ShareDetails.js'
 import ShareRequests from '../mixins/ShareRequests.js'
@@ -50,6 +59,7 @@ export default {
 	name: 'SharingInput',
 
 	components: {
+		NcListItemIcon,
 		NcSelect,
 	},
 
@@ -280,10 +290,20 @@ export default {
 			// if there is a condition specified, filter it
 			const externalResults = this.externalResults.filter((result) => !result.condition || result.condition(this))
 
-			const allSuggestions = exactSuggestions.concat(suggestions).concat(externalResults).concat(lookupEntry)
+			this.suggestions = this.describeDuplicates(exactSuggestions.concat(suggestions).concat(externalResults).concat(lookupEntry))
 
-			// Count occurrences of display names in order to provide a distinguishable description if needed
-			const nameCounts = allSuggestions.reduce((nameCounts, result) => {
+			this.loading = false
+			logger.debug('sharing suggestions', { suggestions: this.suggestions })
+		},
+
+		/**
+		 * Add a distinguishable description to options sharing their display name
+		 *
+		 * @param {object[]} options the select options
+		 * @return {object[]}
+		 */
+		describeDuplicates(options) {
+			const nameCounts = options.reduce((nameCounts, result) => {
 				if (!result.displayName) {
 					return nameCounts
 				}
@@ -294,16 +314,12 @@ export default {
 				return nameCounts
 			}, {})
 
-			this.suggestions = allSuggestions.map((item) => {
-				// Make sure that items with duplicate displayName get the shareWith applied as a description
+			return options.map((item) => {
 				if (nameCounts[item.displayName] > 1 && !item.desc) {
 					return { ...item, desc: item.shareWithDisplayNameUnique }
 				}
 				return item
 			})
-
-			this.loading = false
-			logger.debug('sharing suggestions', { suggestions: this.suggestions })
 		},
 
 		/**
@@ -342,10 +358,10 @@ export default {
 				.reduce((arr, elem) => arr.concat(elem), [])
 
 			// remove invalid data and format to user-select layout
-			this.recommendations = this.filterOutExistingShares(rawRecommendations)
+			this.recommendations = this.describeDuplicates(this.filterOutExistingShares(rawRecommendations)
 				.filter((result) => this.filterByTrustedServer(result))
 				.map((share) => this.formatForMultiselect(share))
-				.concat(externalResults)
+				.concat(externalResults))
 
 			this.loading = false
 			logger.debug('sharing recommendations', { recommendations: this.recommendations })
@@ -489,9 +505,14 @@ export default {
 		formatForMultiselect(result) {
 			let subname
 			let displayName = result.name || result.label
+			// The API provides an array for contacts with several emails and nothing for remotes
+			let shareWithDisplayNameUnique = typeof result.shareWithDisplayNameUnique === 'string' ? result.shareWithDisplayNameUnique : ''
+			if ([ShareType.User, ShareType.Remote, ShareType.RemoteGroup].includes(result.value.shareType)) {
+				shareWithDisplayNameUnique ||= result.value.shareWith
+			}
 
 			if (result.value.shareType === ShareType.User && this.config.shouldAlwaysShowUnique) {
-				subname = result.shareWithDisplayNameUnique ?? ''
+				subname = shareWithDisplayNameUnique
 			} else if (result.value.shareType === ShareType.Email) {
 				subname = result.value.shareWith
 			} else if (result.value.shareType === ShareType.Remote || result.value.shareType === ShareType.RemoteGroup) {
@@ -513,7 +534,7 @@ export default {
 				displayName,
 				subname,
 				url: result.avatar,
-				shareWithDisplayNameUnique: result.shareWithDisplayNameUnique || '',
+				shareWithDisplayNameUnique,
 				...this.shareTypeToIcon(result.value.shareType),
 			}
 		},
