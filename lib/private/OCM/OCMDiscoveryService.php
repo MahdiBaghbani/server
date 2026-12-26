@@ -18,6 +18,7 @@ use OC\OCM\Model\OCMProvider;
 use OCP\AppFramework\Attribute\Consumable;
 use OCP\AppFramework\Http;
 use OCP\EventDispatcher\IEventDispatcher;
+use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
 use OCP\Http\Client\IClient;
 use OCP\Http\Client\IClientService;
@@ -274,7 +275,7 @@ final class OCMDiscoveryService implements IOCMDiscoveryService {
 	 * @since 33.0.0
 	 */
 	#[\Override]
-	public function getIncomingSignedRequest(?string $ocmAddress = null): ?IIncomingSignedRequest {
+	public function getIncomingSignedRequest(string|ICloudId|null $ocmAddress = null): ?IIncomingSignedRequest {
 		$origin = $ocmAddress !== null ? $this->getHostFromOcmAddress($ocmAddress) : null;
 		try {
 			$signedRequest = $this->signatureManager->getIncomingSignedRequest($this->signatoryManager, null, $origin);
@@ -333,7 +334,7 @@ final class OCMDiscoveryService implements IOCMDiscoveryService {
 	 * @since 35.0.0
 	 */
 	#[\Override]
-	public function confirmRequestOrigin(?string $signedOrigin, string $ocmAddress): void {
+	public function confirmRequestOrigin(?string $signedOrigin, string|ICloudId $ocmAddress): void {
 		if ($this->appConfig->getValueBool('core', OCMSignatoryManager::APPCONFIG_SIGN_DISABLED, lazy: true)) {
 			return;
 		}
@@ -359,18 +360,19 @@ final class OCMDiscoveryService implements IOCMDiscoveryService {
 	/**
 	 * Extract the signer origin (host) from an OCM address (`user@host`).
 	 *
-	 * @param string $entry OCM address in `user@host` or `user@https://host` form
+	 * @param string|ICloudId $entry OCM address or resolved identity
 	 * @return string the host (with port) of the OCM address
 	 * @throws IncomingRequestException on malformed address or unresolvable host
 	 */
-	private function getHostFromOcmAddress(string $entry): string {
+	private function getHostFromOcmAddress(string|ICloudId $entry): string {
+		$address = $entry instanceof ICloudId ? $entry->getId() : $entry;
 		try {
-			$cloudId = $this->cloudIdManager->resolveCloudId(trim($entry, '@'));
+			$cloudId = $entry instanceof ICloudId ? $entry : $this->cloudIdManager->resolveCloudId(trim($address, '@'));
 			return $this->signatureManager->extractIdentityFromUri($cloudId->getRemote());
 		} catch (\InvalidArgumentException $e) {
-			throw new IncomingRequestException('invalid OCM address: ' . $entry, previous: $e);
+			throw new IncomingRequestException('invalid OCM address: ' . $address, previous: $e);
 		} catch (IdentityNotFoundException $e) {
-			throw new IncomingRequestException('invalid host within OCM address: ' . $entry, previous: $e);
+			throw new IncomingRequestException('invalid host within OCM address: ' . $address, previous: $e);
 		}
 	}
 

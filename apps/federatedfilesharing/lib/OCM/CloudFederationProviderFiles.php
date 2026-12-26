@@ -30,6 +30,7 @@ use OCP\Federation\Exceptions\ProviderCouldNotAddShareException;
 use OCP\Federation\ICloudFederationFactory;
 use OCP\Federation\ICloudFederationProviderManager;
 use OCP\Federation\ICloudFederationShare;
+use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
 use OCP\Federation\ISenderDomainAwareCloudFederationProvider;
 use OCP\Federation\ISignedCloudFederationProvider;
@@ -231,7 +232,11 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 						->setLink($link)
 						->setObject('remote_share', (string)$externalShare->getId(), $name);
 					$this->activityManager->publish($event);
-					$this->notifyAboutNewShare($shareWith, (string)$externalShare->getId(), $ownerFederatedId, $sharedByFederatedId, $name, $ownerDisplayName, $ocmOwner !== null);
+					$this->notifyAboutNewShare(
+						$shareWith, (string)$externalShare->getId(), $ownerFederatedId, $sharedByFederatedId, $name, $ownerDisplayName,
+						ocmOwner: $ocmOwner !== null,
+						ocmSender: $share instanceof CloudFederationShare && $share->hasOcmSender(),
+					);
 
 					// If auto-accept is enabled, accept the share
 					if ($autoAccept) {
@@ -334,13 +339,13 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 		return $shareType === 'group' ? IShare::TYPE_GROUP : IShare::TYPE_USER;
 	}
 
-	private function notifyAboutNewShare(string $shareWith, string $shareId, $ownerFederatedId, $sharedByFederatedId, string $name, string $displayName, bool $ocm = false): void {
+	private function notifyAboutNewShare(string $shareWith, string $shareId, $ownerFederatedId, $sharedByFederatedId, string $name, string $displayName, bool $ocmOwner = false, bool $ocmSender = false): void {
 		$notification = $this->notificationManager->createNotification();
 		$notification->setApp('files_sharing')
 			->setUser($shareWith)
 			->setDateTime(new \DateTime())
 			->setObject('remote_share', $shareId)
-			->setSubject('remote_share', [$ownerFederatedId, $sharedByFederatedId, trim($name, '/'), $displayName, $ocm]);
+			->setSubject('remote_share', [$ownerFederatedId, $sharedByFederatedId, trim($name, '/'), $displayName, $ocmOwner, $ocmSender]);
 
 		$declineAction = $notification->createAction();
 		$declineAction->setLabel('decline')
@@ -766,6 +771,12 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 		string $sharedSecret,
 		array $payload,
 	): string {
+		$identity = $this->getNotificationIdentity($sharedSecret);
+		return $identity instanceof ICloudId ? $identity->getId() : $identity;
+	}
+
+	/** Legacy IDs remain strings so discovery can use registered cloud ID resolvers. */
+	public function getNotificationIdentity(#[SensitiveParameter] string $sharedSecret): string|ICloudId {
 		$provider = $this->shareProviderFactory->getProviderForType(IShare::TYPE_REMOTE);
 		try {
 			$share = $provider->getShareByToken($sharedSecret);
@@ -776,7 +787,7 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 				return '';
 			}
 
-			return $share->getUser() . '@' . $share->getRemote();
+			return $this->cloudIdManager->getCloudId($share->getOwner(), $share->getRemote());
 		}
 
 		// if uid_owner is a local account, the request comes from the recipient
@@ -784,7 +795,7 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 		$localOwner = $this->userManager->get($share->getShareOwner()) !== null;
 		$identity = $localOwner ? $share->getSharedWith() : $share->getShareOwner();
 		$marked = $share->getAttributes()?->getAttribute('federation', $localOwner ? 'ocm' : 'ocmOwner') === true;
-		return $marked ? CloudId::fromOcm($identity)->getOriginAddress() : $identity;
+		return $marked ? CloudId::fromOcm($identity) : $identity;
 	}
 
 	/**

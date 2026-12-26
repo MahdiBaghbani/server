@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Test\OCM;
 
+use OC\Federation\CloudId;
 use OC\OCM\OCMDiscoveryService;
 use OC\OCM\OCMSignatoryManager;
 use OCP\EventDispatcher\IEventDispatcher;
@@ -22,6 +23,7 @@ use OCP\Security\Signature\Exceptions\IncomingRequestException;
 use OCP\Security\Signature\Exceptions\SignatureNotFoundException;
 use OCP\Security\Signature\IIncomingSignedRequest;
 use OCP\Security\Signature\ISignatureManager;
+use OCP\Security\Signature\Model\Signatory;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
 use Test\TestCase;
@@ -37,8 +39,7 @@ class DiscoveryServiceSignedRequestTest extends TestCase {
 
 		$this->signatureManager = $this->createMock(ISignatureManager::class);
 		$this->signatureManager->method('extractIdentityFromUri')
-			->with('https://remote.example')
-			->willReturn('remote.example');
+			->willReturnCallback(Signatory::extractIdentityFromUri(...));
 		$this->signatoryManager = $this->createMock(OCMSignatoryManager::class);
 
 		$this->discoveryService = new OCMDiscoveryService(
@@ -59,6 +60,19 @@ class DiscoveryServiceSignedRequestTest extends TestCase {
 		$signedRequest = $this->createMock(IIncomingSignedRequest::class);
 		$signedRequest->method('getOrigin')->willReturn($origin);
 		return $signedRequest;
+	}
+
+	public function testResolvedOriginDoesNotRequireALegacyAddress(): void {
+		$host = str_repeat(str_repeat('a', 62) . '.', 3) . str_repeat('b', 60);
+		$owner = CloudId::fromOcm('a@x/y@' . $host);
+		$request = $this->mockSignedRequest($host);
+		$this->signatureManager->expects($this->once())->method('getIncomingSignedRequest')
+			->with($this->signatoryManager, null, $host)->willReturn($request);
+
+		self::assertSame($request, $this->discoveryService->getIncomingSignedRequest($owner));
+		$this->discoveryService->confirmRequestOrigin($request->getOrigin(), $owner);
+		$this->expectException(IncomingRequestException::class);
+		$this->discoveryService->confirmRequestOrigin('x', $owner);
 	}
 
 	public function testGetIncomingSignedRequestFromDomain(): void {

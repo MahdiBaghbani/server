@@ -54,11 +54,6 @@ class CloudId implements ICloudId {
 			: filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) !== false;
 	}
 
-	/** Discovery verifies the server using a legacy cloud ID, which cannot encode an opaque user. */
-	public function getOriginAddress(): string {
-		return 'ocm@' . $this->getRemote();
-	}
-
 	/**
 	 * The full remote cloud id
 	 *

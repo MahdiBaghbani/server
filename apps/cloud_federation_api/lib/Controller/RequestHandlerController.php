@@ -10,10 +10,12 @@ namespace OCA\CloudFederationAPI\Controller;
 use OC\AppFramework\Http\Attributes\FederationRateLimit;
 use OC\Federation\CloudFederationShare;
 use OC\Federation\CloudId;
+use OC\Federation\CloudIdManager;
 use OC\Federation\SenderDomainAwareCloudFederationNotification;
 use OC\OCM\OCMSignatoryManager;
 use OCA\CloudFederationAPI\Config;
 use OCA\CloudFederationAPI\ResponseDefinitions;
+use OCA\FederatedFileSharing\OCM\CloudFederationProviderFiles;
 use OCP\AppFramework\Controller;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\BruteForceProtection;
@@ -30,6 +32,7 @@ use OCP\Federation\Exceptions\ProviderDoesNotExistsException;
 use OCP\Federation\ICloudFederationFactory;
 use OCP\Federation\ICloudFederationNotification;
 use OCP\Federation\ICloudFederationProviderManager;
+use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
 use OCP\Federation\ISenderDomainAwareCloudFederationProvider;
 use OCP\Federation\ISignedCloudFederationProvider;
@@ -43,7 +46,6 @@ use OCP\Log\Audit\CriticalActionPerformedEvent;
 use OCP\OCM\Events\OCMNotificationReceivedEvent;
 use OCP\OCM\IOCMDiscoveryService;
 use OCP\Security\Signature\Exceptions\IncomingRequestException;
-use OCP\Security\Signature\IIncomingSignedRequest;
 use OCP\Share\Exceptions\ShareNotFound;
 use Psr\Log\LoggerInterface;
 
@@ -119,10 +121,7 @@ class RequestHandlerController extends Controller {
 		}
 		if (!$this->appConfig->getValueBool('core', OCMSignatoryManager::APPCONFIG_SIGN_DISABLED, lazy: true)) {
 			try {
-				// if request is signed and well signed, no exceptions are thrown
-				// if request is not signed and host is known for not supporting signed request, no exception are thrown
-				$signedRequest = $this->ocmDiscoveryService->getIncomingSignedRequest($ocmOwner?->getOriginAddress() ?? $owner);
-				$this->confirmSignedOrigin($signedRequest, $owner, $ocmOwner);
+				$ocmOwner = $this->confirmSignedOrigin($owner, $sender, $ocmOwner);
 			} catch (IncomingRequestException $e) {
 				$this->logger->warning('incoming request exception', ['exception' => $e]);
 				return new JSONResponse(['message' => $e->getMessage(), 'validationErrors' => []], Http::STATUS_BAD_REQUEST);
@@ -258,8 +257,11 @@ class RequestHandlerController extends Controller {
 			// Pass the original cloud ID so the factory can discover capabilities without warning.
 			// Then reset shareWith to the local username that shareReceived() needs for user lookup.
 			$share = $this->factory->getCloudFederationShare($shareWithCloudId, $name, $description, $providerId, $owner, $ownerDisplayName, $sharedBy, $sharedByDisplayName, '', $shareType, $resourceType);
-			if ($ocmOwner !== null && $share instanceof CloudFederationShare) {
-				$share->setOwner($ocmOwner);
+			if ($ocmFile && $share instanceof CloudFederationShare) {
+				if ($ocmOwner !== null) {
+					$share->setOwner($ocmOwner);
+				}
+				$share->setSharedBy($sharedBy, ocm: true);
 			}
 			$share->setShareWith($shareWith);
 			$share->setProtocol($protocol);
@@ -527,15 +529,48 @@ class RequestHandlerController extends Controller {
 	 *
 	 * @throws IncomingRequestException
 	 */
-	private function confirmSignedOrigin(?IIncomingSignedRequest $signedRequest, string $owner, ?CloudId $ocmOwner): void {
+	private function confirmSignedOrigin(string $owner, ?string $sender, ?CloudId $ocmOwner): ?CloudId {
+		$legacyDomain = $ocmOwner !== null && $owner === $sender ? $this->legacyOwnerDomain($ocmOwner) : null;
+		try {
+			$signedRequest = $this->ocmDiscoveryService->getIncomingSignedRequest($ocmOwner ?? $owner);
+		} catch (IncomingRequestException $e) {
+			// RFC 9421 needs a candidate origin before the signature can be verified.
+			if ($legacyDomain === null || $this->request->getHeader('Signature-Input') === '') {
+				throw $e;
+			}
+			$signedRequest = $this->ocmDiscoveryService->getIncomingSignedRequestFromDomain($legacyDomain);
+		}
+
 		if ($signedRequest !== null) {
 			$body = json_decode($signedRequest->getBody(), true) ?? [];
 			$owner = $body['owner'] ?? '';
 			if ($ocmOwner !== null && $owner !== $ocmOwner->getId()) {
 				throw new IncomingRequestException('Signed owner does not match share owner');
 			}
+			if ($legacyDomain === $signedRequest->getOrigin() && ($body['sender'] ?? null) === $owner) {
+				$ocmOwner = null;
+			}
 		}
-		$this->ocmDiscoveryService->confirmRequestOrigin($signedRequest?->getOrigin(), $ocmOwner?->getOriginAddress() ?? trim($owner, '@'));
+		$this->ocmDiscoveryService->confirmRequestOrigin($signedRequest?->getOrigin(), $ocmOwner ?? trim($owner, '@'));
+		return $ocmOwner;
+	}
+
+	private function legacyOwnerDomain(CloudId $owner): ?string {
+		if (!str_contains($owner->getUser(), '/')) {
+			return null;
+		}
+		try {
+			$legacy = CloudIdManager::resolveLegacyCloudId($owner->getId());
+		} catch (\InvalidArgumentException) {
+			return null;
+		}
+		if ($legacy->getId() !== $owner->getId()
+			|| !preg_match('~^https?://([^/]+)/[^?#\x00-\x20\x7f]+$~D', $legacy->getRemote(), $parts)
+			|| !CloudId::isValidOcmServer($parts[1])
+			|| 'https://' . $parts[1] === $owner->getRemote()) {
+			return null;
+		}
+		return $parts[1];
 	}
 
 	/**
@@ -548,7 +583,7 @@ class RequestHandlerController extends Controller {
 	 * @throws IncomingRequestException
 	 * @throws BadRequestException
 	 */
-	private function resolveNotificationIdentity(string $resourceType, array $notification): string {
+	private function resolveNotificationIdentity(string $resourceType, array $notification): string|ICloudId {
 		$sharedSecret = $notification['sharedSecret'] ?? '';
 		if ($sharedSecret === '') {
 			throw new BadRequestException(['sharedSecret']);
@@ -556,6 +591,9 @@ class RequestHandlerController extends Controller {
 
 		try {
 			$provider = $this->cloudFederationProviderManager->getCloudFederationProvider($resourceType);
+			if ($provider instanceof CloudFederationProviderFiles) {
+				return $provider->getNotificationIdentity($sharedSecret);
+			}
 			if ($provider instanceof ISignedCloudFederationProvider || $provider instanceof \NCU\Federation\ISignedCloudFederationProvider) {
 				return $provider->getFederationIdFromSharedSecret($sharedSecret, $notification);
 			}

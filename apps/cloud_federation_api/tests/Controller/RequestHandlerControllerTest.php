@@ -10,9 +10,11 @@ declare(strict_types=1);
 namespace OCA\CloudFederationAPI\Tests\Controller;
 
 use OC\Federation\CloudFederationShare;
+use OC\Federation\CloudId;
 use OC\OCM\OCMSignatoryManager;
 use OCA\CloudFederationAPI\Config;
 use OCA\CloudFederationAPI\Controller\RequestHandlerController;
+use OCA\FederatedFileSharing\OCM\CloudFederationProviderFiles;
 use OCP\AppFramework\Http;
 use OCP\EventDispatcher\Event;
 use OCP\EventDispatcher\IEventDispatcher;
@@ -43,6 +45,7 @@ use Psr\Log\LoggerInterface;
 use Test\TestCase;
 
 class RequestHandlerControllerTest extends TestCase {
+	private IRequest&MockObject $request;
 	private IUserManager&MockObject $userManager;
 	private ICloudFederationProviderManager&MockObject $providerManager;
 	private ICloudFederationProvider&MockObject $provider;
@@ -85,10 +88,6 @@ class RequestHandlerControllerTest extends TestCase {
 			});
 		$this->factory->method('getCloudFederationNotification')->willReturn($this->createMock(ICloudFederationNotification::class));
 
-		$signedRequest = $this->createMock(IIncomingSignedRequest::class);
-		$signedRequest->method('getOrigin')->willReturn('remote.example');
-		$this->ocmDiscoveryService->method('getIncomingSignedRequestFromDomain')->with('remote.example')->willReturn($signedRequest);
-
 		$this->dispatcher->method('dispatchTyped')
 			->willReturnCallback(function (Event $event): void {
 				$this->dispatchedEvents[] = $event;
@@ -96,9 +95,10 @@ class RequestHandlerControllerTest extends TestCase {
 
 		$urlGenerator = $this->createMock(IURLGenerator::class);
 		$urlGenerator->method('getBaseUrl')->willReturnCallback(fn () => $this->baseUrl);
+		$this->request = $this->createMock(IRequest::class);
 		$this->controller = new RequestHandlerController(
 			'cloud_federation_api',
-			$this->createMock(IRequest::class),
+			$this->request,
 			$this->createMock(LoggerInterface::class),
 			$this->userManager,
 			$this->createMock(IGroupManager::class),
@@ -169,14 +169,15 @@ class RequestHandlerControllerTest extends TestCase {
 	#[\PHPUnit\Framework\Attributes\TestWith(['alice', 'https://local.example/cloud', false, 'local.example/cloud'])]
 	#[\PHPUnit\Framework\Attributes\TestWith(['alice', 'https://local.example/cloud@local.example', false, 'local.example/cloud@local.example'])]
 	#[\PHPUnit\Framework\Attributes\TestWith(['alice', 'local_cloud', false])]
-	public function testIncomingOcmRecipientAndSender(string $user, string $server, bool $ocm, ?string $base = null): void {
+	#[\PHPUnit\Framework\Attributes\TestWith(['alice', 'local.example', true, null, 'alice@source.example/cloud', null])]
+	public function testIncomingOcmRecipientAndSender(string $user, string $server, bool $ocm, ?string $base = null, string $owner = 'a@issuer/realm@remote.example', ?string $ocmUser = 'a@issuer/realm'): void {
 		$this->config->method('getSupportedShareTypes')->willReturn(['user']);
 		$base ??= $server;
 		$this->baseUrl = 'https://' . $base;
 		$address = $user . '@' . $server;
 		$this->cloudIdManager->method('removeProtocolFromUrl')->with($this->baseUrl)->willReturn($base);
 		$this->cloudIdManager->expects($this->once())->method('resolveCloudId')->with($address, $ocm)
-			->willReturn(new \OC\Federation\CloudId($address, $user, $this->baseUrl));
+			->willReturn(new CloudId($address, $user, $this->baseUrl));
 		$this->userManager->method('getUserNameFromLoginName')->with($user)->willReturn($user);
 		$this->userManager->method('userExists')->with($user)->willReturn(true);
 		$this->factory->method('getCloudFederationShare')->willReturnCallback(
@@ -185,35 +186,73 @@ class RequestHandlerControllerTest extends TestCase {
 		);
 		$this->provider->expects($this->once())->method('shareReceived')->with(self::callback(
 			static fn (ICloudFederationShare $share) => $share->getShareWith() === $user
-				&& $share->getOwner() === 'a@issuer/realm@remote.example'
-				&& $share instanceof CloudFederationShare && $share->getOcmOwner()?->getUser() === 'a@issuer/realm'
-				&& $share->getSharedBy() === 'sender@other.example'
+				&& $share->getOwner() === $owner
+				&& $share instanceof CloudFederationShare && $share->hasOcmSender()
+				&& $share->getOcmOwner()?->getUser() === $ocmUser
+				&& $share->getSharedBy() === 'b@issuer/realm@hub.example'
 				&& $share->getSharedByDisplayName() === 'Sender'
 		));
 		$response = $this->controller->addShare(
-			$address, 'file.txt', null, '12', 'a@issuer/realm@remote.example', 'Owner',
+			$address, 'file.txt', null, '12', $owner, 'Owner',
 			'legacy@remote.example', 'Legacy', ['name' => 'webdav', 'options' => ['sharedSecret' => 'secret']],
-			'user', 'file', 'sender@other.example', 'Sender',
+			'user', 'file', 'b@issuer/realm@hub.example', 'Sender',
 		);
 		self::assertSame(Http::STATUS_CREATED, $response->getStatus());
 	}
 
-	#[\PHPUnit\Framework\Attributes\TestWith([true])]
-	#[\PHPUnit\Framework\Attributes\TestWith([false])]
-	public function testOcmOwnerOriginIsCheckedAgainstSignedBody(bool $sameOwner): void {
+	#[\PHPUnit\Framework\Attributes\TestWith([true, 'issuer', false])]
+	#[\PHPUnit\Framework\Attributes\TestWith([true, 'unrelated.example', true])]
+	#[\PHPUnit\Framework\Attributes\TestWith([false, 'issuer', true])]
+	public function testOcmOwnerOriginIsCheckedAgainstSignedBody(bool $sameOwner, string $signer, bool $includeSender): void {
 		$owner = 'a@issuer/realm@remote.example:8443';
 		$request = $this->createMock(IIncomingSignedRequest::class);
-		$request->method('getBody')->willReturn(json_encode(['owner' => $sameOwner ? $owner : 'a@issuer']));
-		$request->method('getOrigin')->willReturn('issuer');
-		$origin = self::callback(static fn (string $identity) => \OC\Federation\CloudIdManager::resolveLegacyCloudId($identity)->getRemote() === 'https://remote.example:8443');
+		$request->method('getBody')->willReturn(json_encode(['owner' => $sameOwner ? $owner : 'a@issuer', 'sender' => $includeSender ? $owner : null], JSON_THROW_ON_ERROR));
+		$request->method('getOrigin')->willReturn($signer);
+		$origin = self::callback(static fn (ICloudId $identity) => $identity->getId() === $owner && $identity->getRemote() === 'https://remote.example:8443');
 		$this->ocmDiscoveryService->expects($this->once())->method('getIncomingSignedRequest')->with($origin)->willReturn($request);
 		$this->ocmDiscoveryService->expects($sameOwner ? $this->once() : $this->never())->method('confirmRequestOrigin')
-			->with('issuer', $origin)
+			->with($signer, $origin)
 			->willThrowException(new IncomingRequestException('wrong origin'));
 		$this->provider->expects($this->never())->method('shareReceived');
 		$response = $this->controller->addShare('bob@local.example', 'file', null, '12', $owner, null,
 			null, null, ['name' => 'webdav', 'options' => ['sharedSecret' => 'secret']], 'user', 'file', $owner);
 		self::assertSame(Http::STATUS_BAD_REQUEST, $response->getStatus());
+	}
+
+	#[\PHPUnit\Framework\Attributes\TestWith(['source.example'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['source.example', true])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['other.example'])]
+	public function testSignedOriginDisambiguatesOwnerPath(string $origin, bool $rfc9421 = false): void {
+		$owner = 'a@source.example/team@other.example';
+		$signed = $this->createMock(IIncomingSignedRequest::class);
+		$signed->method('getBody')->willReturn(json_encode(['owner' => $owner, 'sender' => $owner], JSON_THROW_ON_ERROR));
+		$signed->method('getOrigin')->willReturn($origin);
+		$this->request->method('getHeader')->with('Signature-Input')->willReturn($rfc9421 ? 'sig' : '');
+		$lookup = $this->ocmDiscoveryService->expects($this->once())->method('getIncomingSignedRequest')
+			->with(CloudId::fromOcm($owner));
+		if ($rfc9421) {
+			$lookup->willThrowException(new IncomingRequestException('Unknown signing key'));
+			$this->ocmDiscoveryService->expects($this->once())->method('getIncomingSignedRequestFromDomain')
+				->with($origin)->willReturn($signed);
+		} else {
+			$lookup->willReturn($signed);
+		}
+		$legacy = $origin === 'source.example';
+		$this->ocmDiscoveryService->expects($this->once())->method('confirmRequestOrigin')
+			->with($origin, $legacy ? $owner : CloudId::fromOcm($owner));
+		$this->config->method('getSupportedShareTypes')->willReturn(['user']);
+		$this->cloudIdManager->method('resolveCloudId')->willReturn(CloudId::fromOcm('bob@local.example'));
+		$this->userManager->method('getUserNameFromLoginName')->willReturn('bob');
+		$this->userManager->method('userExists')->willReturn(true);
+		$share = new CloudFederationShare(owner: $owner, sharedBy: $owner);
+		$this->factory->method('getCloudFederationShare')->willReturn($share);
+		$this->provider->expects($this->once())->method('shareReceived')->with($share);
+
+		$response = $this->controller->addShare('bob@local.example', 'file', null, '12', $owner, null,
+			null, null, ['name' => 'webdav', 'options' => ['sharedSecret' => 'secret']], 'user', 'file', $owner);
+		self::assertSame(Http::STATUS_CREATED, $response->getStatus());
+		self::assertSame($owner, $share->getOwner());
+		self::assertSame($legacy ? null : 'a@source.example/team', $share->getOcmOwner()?->getUser());
 	}
 
 	public function testAddShareWithMissingArgumentsDoesNotLog(): void {
@@ -244,6 +283,17 @@ class RequestHandlerControllerTest extends TestCase {
 		], $auditEvents[0]->getParameters());
 	}
 
+	public function testFileNotificationKeepsResolvedIdentity(): void {
+		$identity = CloudId::fromOcm('a@issuer/realm@remote.example');
+		$this->provider = $this->createMock(CloudFederationProviderFiles::class);
+		$this->provider->method('getNotificationIdentity')->with('secret')->willReturn($identity);
+		$this->ocmDiscoveryService->expects($this->once())->method('getIncomingSignedRequest')->with($identity);
+		$this->ocmDiscoveryService->expects($this->once())->method('confirmRequestOrigin')->with(null, $identity);
+
+		$response = $this->controller->receiveNotification('SHARE_ACCEPTED', 'file', '12', ['sharedSecret' => 'secret'], null, null);
+		self::assertSame(Http::STATUS_CREATED, $response->getStatus());
+	}
+
 	public function testReceiveNotificationForUnknownShareDoesNotLog(): void {
 		$this->provider->method('notificationReceived')->willThrowException(new ShareNotFound());
 
@@ -263,7 +313,14 @@ class RequestHandlerControllerTest extends TestCase {
 		));
 	}
 
+	private function mockSignedNotification(): void {
+		$signedRequest = $this->createMock(IIncomingSignedRequest::class);
+		$signedRequest->method('getOrigin')->willReturn('remote.example');
+		$this->ocmDiscoveryService->method('getIncomingSignedRequestFromDomain')->with('remote.example')->willReturn($signedRequest);
+	}
+
 	public function testReceiveNotificationWithSenderDomain(): void {
+		$this->mockSignedNotification();
 		$this->senderDomainAwareProvider->expects($this->once())
 			->method('senderDomainAwareNotificationReceived')
 			->with('CIRCLES_EVENT', null, ['event' => []], 'remote.example', null)
@@ -281,6 +338,7 @@ class RequestHandlerControllerTest extends TestCase {
 	}
 
 	public function testReceiveNotificationWithSenderDomainConfirmsSharedSecretOrigin(): void {
+		$this->mockSignedNotification();
 		$this->senderDomainAwareProvider->method('getFederationIdFromSharedSecret')
 			->with('secret', ['sharedSecret' => 'secret'])
 			->willReturn('bob@remote.example');
@@ -295,6 +353,7 @@ class RequestHandlerControllerTest extends TestCase {
 	}
 
 	public function testReceiveNotificationWithSenderDomainRejectsSharedSecretFromOtherOrigin(): void {
+		$this->mockSignedNotification();
 		$this->senderDomainAwareProvider->method('getFederationIdFromSharedSecret')
 			->willReturn('bob@other.example');
 		$this->ocmDiscoveryService->method('confirmRequestOrigin')
@@ -314,6 +373,7 @@ class RequestHandlerControllerTest extends TestCase {
 	}
 
 	public function testReceiveNotificationWithSenderDomainForProviderNotSenderDomainAware(): void {
+		$this->mockSignedNotification();
 		$this->provider->expects($this->never())->method('notificationReceived');
 
 		$response = $this->controller->receiveNotification('SHARE_ACCEPTED', 'file', null, [], 'remote.example', null);
@@ -323,6 +383,7 @@ class RequestHandlerControllerTest extends TestCase {
 	}
 
 	public function testReceiveNotificationWithSenderDomainWithoutProvider(): void {
+		$this->mockSignedNotification();
 		$response = $this->controller->receiveNotification('SHARE_ACCEPTED', null, null, [], 'remote.example', 'user');
 
 		$this->assertSame(Http::STATUS_NOT_IMPLEMENTED, $response->getStatus());

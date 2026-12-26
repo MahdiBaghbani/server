@@ -3308,6 +3308,9 @@
                             "value"
                         ],
                         "properties": {
+                            "shareWithDisplayNameUnique": {
+                                "type": "string"
+                            },
                             "uuid": {
                                 "type": "string"
                             },
@@ -3329,6 +3332,12 @@
                                         ],
                                         "properties": {
                                             "server": {
+                                                "type": "string"
+                                            },
+                                            "user": {
+                                                "type": "string"
+                                            },
+                                            "ocmContact": {
                                                 "type": "string"
                                             }
                                         }
@@ -19444,6 +19453,18 @@
                                     "resourceType": {
                                         "type": "string",
                                         "description": "'file', 'calendar',..."
+                                    },
+                                    "sender": {
+                                        "type": "string",
+                                        "nullable": true,
+                                        "default": null,
+                                        "description": "OCM sender identifier"
+                                    },
+                                    "senderDisplayName": {
+                                        "type": "string",
+                                        "nullable": true,
+                                        "default": null,
+                                        "description": "Display name of the sender"
                                     }
                                 }
                             }
@@ -28088,6 +28109,12 @@
                                             "true"
                                         ],
                                         "description": "Send a mail to the recipient"
+                                    },
+                                    "ocmContact": {
+                                        "type": "string",
+                                        "nullable": true,
+                                        "default": null,
+                                        "description": "Identifier of the selected OCM contact address"
                                     }
                                 }
                             }
