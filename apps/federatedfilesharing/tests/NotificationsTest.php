@@ -135,6 +135,7 @@ class NotificationsTest extends \Test\TestCase {
 	#[TestWith(['user@https://remote.example', 'user@remote.example', 'https://remote.example'])]
 	#[TestWith(['user@example.org@https://cloud.example', 'user@example.org@cloud.example', 'https://cloud.example'])]
 	#[TestWith(['uuid@https://cloud.example@cloud.example', 'uuid@https://cloud.example@cloud.example', 'https://cloud.example@cloud.example'])]
+	#[TestWith(['uuid@https://login.example/realm@cloud.example', 'uuid@https://login.example/realm@cloud.example', 'https://login.example/realm@cloud.example'])]
 	#[TestWith(['user@remote.example:8443', 'user@remote.example:8443', 'https://remote.example:8443'])]
 	#[TestWith(['user@remote.example:443', 'user@remote.example:443', 'https://remote.example:443'])]
 	#[TestWith(['user@remote.example/nextcloud', 'user@remote.example/nextcloud', 'https://remote.example/nextcloud'])]
@@ -182,7 +183,7 @@ class NotificationsTest extends \Test\TestCase {
 
 	public static function legacyPermissionsProvider(): array {
 		return [
-			'new share' => ['share', ['token' => 'share-secret']],
+			'new share' => ['share', ['token' => 'share-secret', 'shareWith' => 'user']],
 			'permission update' => ['permissions', ['token' => 'share-secret', 'permissions' => Constants::PERMISSION_READ]],
 		];
 	}
@@ -191,6 +192,10 @@ class NotificationsTest extends \Test\TestCase {
 	public function testLegacyPermissions(string $action, array $expectedFields): void {
 		$this->addressHandler->method('urlContainProtocol')->willReturn(true);
 		$fields = ['token' => 'share-secret', 'permissions' => Constants::PERMISSION_READ];
+		if ($action === 'share') {
+			$fields['shareWith'] = 'user';
+			$fields['ocmShareWith'] = 'user@remote.example';
+		}
 		$result = ['success' => true, 'result' => ''];
 		$instance = $this->getInstance(['tryOCMEndPoint', 'tryLegacyEndPoint']);
 		$instance->expects($this->once())->method('tryOCMEndPoint')

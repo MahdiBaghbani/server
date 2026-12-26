@@ -58,8 +58,15 @@ class Notifications {
 		if ($user && $remote) {
 			$local = $this->addressHandler->generateRemoteURL();
 
+			// A later @ can make an explicit scheme part of the user ID.
+			$preserveScheme = str_starts_with($shareWith, $user . '@https://') && str_contains($remote, '@');
+			$server = str_starts_with($remote, 'https://') && !$preserveScheme
+				? $this->addressHandler->removeProtocolFromUrl($remote)
+				: $remote;
+
 			$fields = [
 				'shareWith' => $user,
+				'ocmShareWith' => $user . '@' . $server,
 				'token' => $token,
 				'name' => $name,
 				'remoteId' => $remoteId,
@@ -311,7 +318,7 @@ class Notifications {
 		}
 
 		if ($action === 'share') {
-			unset($fields['permissions']);
+			unset($fields['permissions'], $fields['ocmShareWith']);
 		}
 
 		return $this->tryLegacyEndPoint($remoteDomain, $urlSuffix, $fields);
@@ -368,12 +375,8 @@ class Notifications {
 	protected function tryOCMEndPoint($remoteDomain, $fields, $action) {
 		switch ($action) {
 			case 'share':
-				// With URL userinfo, the scheme may belong to the opaque user ID.
-				$server = str_starts_with($remoteDomain, 'https://') && parse_url($remoteDomain, PHP_URL_USER) === null
-					? $this->addressHandler->removeProtocolFromUrl($remoteDomain)
-					: $remoteDomain;
 				$share = $this->cloudFederationFactory->getCloudFederationShare(
-					$fields['shareWith'] . '@' . $server,
+					$fields['ocmShareWith'],
 					$fields['name'],
 					'',
 					$fields['remoteId'],
