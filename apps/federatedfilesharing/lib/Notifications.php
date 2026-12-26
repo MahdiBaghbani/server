@@ -368,8 +368,8 @@ class Notifications {
 	protected function tryOCMEndPoint($remoteDomain, $fields, $action) {
 		switch ($action) {
 			case 'share':
-				// an OCM address has no scheme, https is assumed
-				$server = str_starts_with($remoteDomain, 'https://')
+				// With URL userinfo, the scheme may belong to the opaque user ID.
+				$server = str_starts_with($remoteDomain, 'https://') && parse_url($remoteDomain, PHP_URL_USER) === null
 					? $this->addressHandler->removeProtocolFromUrl($remoteDomain)
 					: $remoteDomain;
 				$share = $this->cloudFederationFactory->getCloudFederationShare(

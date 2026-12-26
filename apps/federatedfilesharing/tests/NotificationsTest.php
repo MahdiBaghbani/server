@@ -133,9 +133,12 @@ class NotificationsTest extends \Test\TestCase {
 	 */
 	#[TestWith(['user@remote.example', 'user@remote.example', 'https://remote.example'])]
 	#[TestWith(['user@https://remote.example', 'user@remote.example', 'https://remote.example'])]
+	#[TestWith(['user@example.org@https://cloud.example', 'user@example.org@cloud.example', 'https://cloud.example'])]
+	#[TestWith(['uuid@https://cloud.example@cloud.example', 'uuid@https://cloud.example@cloud.example', 'https://cloud.example@cloud.example'])]
 	#[TestWith(['user@remote.example:8443', 'user@remote.example:8443', 'https://remote.example:8443'])]
 	#[TestWith(['user@remote.example:443', 'user@remote.example:443', 'https://remote.example:443'])]
 	#[TestWith(['user@remote.example/nextcloud', 'user@remote.example/nextcloud', 'https://remote.example/nextcloud'])]
+	#[TestWith(['user@remote.example/at@inpath', 'user@remote.example/at@inpath', 'https://remote.example/at@inpath'])]
 	#[TestWith(['user@http://remote.example', 'user@http://remote.example', 'http://remote.example'])]
 	public function testShareAddressAndServerUrl(string $recipient, string $shareWith, string $server): void {
 		$addressHandler = Server::get(AddressHandler::class);
