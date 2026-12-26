@@ -452,7 +452,8 @@ class Storage extends DAV implements ISharedStorage, IDisableEncryptionStorage, 
 			]));
 		} catch (\GuzzleHttp\Exception\RequestException $e) {
 			$this->logger->warning('Failed to fetch share info', ['exception' => $e]);
-			if ($e->getCode() === Http::STATUS_UNAUTHORIZED || $e->getCode() === Http::STATUS_FORBIDDEN) {
+			// our own shareinfo answers 403 or 404, a 401 says nothing about the share
+			if ($e->getCode() === Http::STATUS_FORBIDDEN) {
 				throw new ForbiddenException('The remote server denied access to the share', 0, $e);
 			}
 			if ($e->getCode() === Http::STATUS_NOT_FOUND) {
