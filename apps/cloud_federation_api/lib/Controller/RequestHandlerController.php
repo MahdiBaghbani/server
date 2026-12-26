@@ -8,6 +8,8 @@
 namespace OCA\CloudFederationAPI\Controller;
 
 use OC\AppFramework\Http\Attributes\FederationRateLimit;
+use OC\Federation\CloudFederationShare;
+use OC\Federation\CloudId;
 use OC\Federation\SenderDomainAwareCloudFederationNotification;
 use OC\OCM\OCMSignatoryManager;
 use OCA\CloudFederationAPI\Config;
@@ -88,6 +90,8 @@ class RequestHandlerController extends Controller {
 	 * @param array{name: string, options?: array<string, mixed>, webdav?: array<string, mixed>} $protocol Legacy format: ['name' => 'webdav', 'options' => ['sharedSecret' => '...', 'permissions' => '...']], new single-protocol format: ['name' => 'webdav', 'webdav' => ['uri' => '...', 'sharedSecret' => '...', 'permissions' => [...]]], or multi-protocol envelope per OCM spec: ['name' => 'multi', 'webdav' => ['sharedSecret' => '...', ...], 'webapp' => [...]]
 	 * @param string $shareType 'group' or 'user' share
 	 * @param string $resourceType 'file', 'calendar',...
+	 * @param string|null $sender OCM sender identifier
+	 * @param string|null $senderDisplayName Display name of the sender
 	 *
 	 * @return JSONResponse<Http::STATUS_CREATED, CloudFederationAPIAddShare, array{}>|JSONResponse<Http::STATUS_BAD_REQUEST, CloudFederationAPIValidationError, array{}>|JSONResponse<Http::STATUS_NOT_IMPLEMENTED, CloudFederationAPIError, array{}>
 	 *
@@ -103,13 +107,22 @@ class RequestHandlerController extends Controller {
 	#[NoCSRFRequired]
 	#[BruteForceProtection(action: 'receiveFederatedShare')]
 	#[FederationRateLimit(limit: 5, period: 1200)]
-	public function addShare($shareWith, $name, $description, $providerId, $owner, $ownerDisplayName, $sharedBy, $sharedByDisplayName, $protocol, $shareType, $resourceType) {
+	public function addShare($shareWith, $name, $description, $providerId, $owner, $ownerDisplayName, $sharedBy, $sharedByDisplayName, $protocol, $shareType, $resourceType, ?string $sender = null, ?string $senderDisplayName = null) {
+		$ocmFile = $resourceType === 'file' && $shareType === 'user' && $sender !== null;
+		$ocmOwner = null;
+		if ($ocmFile && is_string($owner) && CloudId::hasOcmServer($owner)) {
+			try {
+				$ocmOwner = CloudId::fromOcm($owner);
+			} catch (\InvalidArgumentException) {
+				return new JSONResponse(['message' => 'Invalid owner', 'validationErrors' => []], Http::STATUS_BAD_REQUEST);
+			}
+		}
 		if (!$this->appConfig->getValueBool('core', OCMSignatoryManager::APPCONFIG_SIGN_DISABLED, lazy: true)) {
 			try {
 				// if request is signed and well signed, no exceptions are thrown
 				// if request is not signed and host is known for not supporting signed request, no exception are thrown
-				$signedRequest = $this->ocmDiscoveryService->getIncomingSignedRequest($owner);
-				$this->confirmSignedOrigin($signedRequest, 'owner', $owner);
+				$signedRequest = $this->ocmDiscoveryService->getIncomingSignedRequest($ocmOwner?->getOriginAddress() ?? $owner);
+				$this->confirmSignedOrigin($signedRequest, $owner, $ocmOwner);
 			} catch (IncomingRequestException $e) {
 				$this->logger->warning('incoming request exception', ['exception' => $e]);
 				return new JSONResponse(['message' => $e->getMessage(), 'validationErrors' => []], Http::STATUS_BAD_REQUEST);
@@ -155,8 +168,22 @@ class RequestHandlerController extends Controller {
 			);
 		}
 
-		$cloudId = $this->cloudIdManager->resolveCloudId($shareWith);
-		$shareWithCloudId = $shareWith; // preserve full cloud ID for factory capability discovery
+		try {
+			$ocm = false;
+			if ($ocmFile) {
+				$baseUrl = $this->urlGenerator->getBaseUrl();
+				$base = $this->cloudIdManager->removeProtocolFromUrl($baseUrl);
+				$local = explode('/', $base, 2)[0];
+				$legacyPath = $base !== $local && (str_ends_with($shareWith, '@' . $baseUrl) || str_ends_with($shareWith, '@' . $base));
+				$ocm = CloudId::isValidOcmServer($local)
+					&& str_ends_with(strtolower($shareWith), '@' . strtolower($local))
+					&& !$legacyPath;
+			}
+			$cloudId = $this->cloudIdManager->resolveCloudId($shareWith, $ocm);
+			$shareWithCloudId = $ocm ? $cloudId : $shareWith;
+		} catch (\InvalidArgumentException) {
+			return new JSONResponse(['message' => 'Invalid shareWith', 'validationErrors' => []], Http::STATUS_BAD_REQUEST);
+		}
 		$shareWith = $cloudId->getUser();
 
 		if ($shareType === 'user') {
@@ -187,6 +214,11 @@ class RequestHandlerController extends Controller {
 				$response->throttle();
 				return $response;
 			}
+		}
+
+		if ($sender !== null) {
+			$sharedBy = $sender;
+			$sharedByDisplayName = $senderDisplayName;
 		}
 
 		// if no explicit display name is given, we use the uid as display name
@@ -226,6 +258,9 @@ class RequestHandlerController extends Controller {
 			// Pass the original cloud ID so the factory can discover capabilities without warning.
 			// Then reset shareWith to the local username that shareReceived() needs for user lookup.
 			$share = $this->factory->getCloudFederationShare($shareWithCloudId, $name, $description, $providerId, $owner, $ownerDisplayName, $sharedBy, $sharedByDisplayName, '', $shareType, $resourceType);
+			if ($ocmOwner !== null && $share instanceof CloudFederationShare) {
+				$share->setOwner($ocmOwner);
+			}
 			$share->setShareWith($shareWith);
 			$share->setProtocol($protocol);
 			if ($provider instanceof IValidationAwareCloudFederationProvider) {
@@ -488,28 +523,19 @@ class RequestHandlerController extends Controller {
 	}
 
 	/**
-	 * confirm that the value related to $key entry from the payload is in format userid@hostname
-	 * and compare hostname with the origin of the signed request.
-	 *
-	 * If request is not signed, we still verify that the hostname from the extracted value does,
-	 * actually, not support signed request
-	 *
-	 * Delegates to {@see IOCMDiscoveryService::confirmRequestOrigin()}.
-	 *
-	 * @param IIncomingSignedRequest|null $signedRequest
-	 * @param string $key entry from data available in data
-	 * @param string $value value itself used in case request is not signed
+	 * Confirm the signed owner or check that the owner's server allows unsigned requests.
 	 *
 	 * @throws IncomingRequestException
 	 */
-	private function confirmSignedOrigin(?IIncomingSignedRequest $signedRequest, string $key, string $value): void {
+	private function confirmSignedOrigin(?IIncomingSignedRequest $signedRequest, string $owner, ?CloudId $ocmOwner): void {
 		if ($signedRequest !== null) {
 			$body = json_decode($signedRequest->getBody(), true) ?? [];
-			$entry = trim(($body[$key] ?? ''), '@');
-		} else {
-			$entry = trim($value, '@');
+			$owner = $body['owner'] ?? '';
+			if ($ocmOwner !== null && $owner !== $ocmOwner->getId()) {
+				throw new IncomingRequestException('Signed owner does not match share owner');
+			}
 		}
-		$this->ocmDiscoveryService->confirmRequestOrigin($signedRequest?->getOrigin(), $entry);
+		$this->ocmDiscoveryService->confirmRequestOrigin($signedRequest?->getOrigin(), $ocmOwner?->getOriginAddress() ?? trim($owner, '@'));
 	}
 
 	/**

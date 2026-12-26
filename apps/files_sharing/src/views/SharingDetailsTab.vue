@@ -435,8 +435,13 @@ export default {
 				case ShareType.Room:
 					return t('files_sharing', 'Share in conversation')
 				case ShareType.Remote: {
-					const [user, server] = this.share.shareWith.split('@')
-					if (this.config.showFederatedSharesAsInternal) {
+					const address = this.share.shareWith
+					const ocm = this.share._share?.ocmContact || this.getShareAttribute('federation', 'ocm') === true
+					const boundary = ocm ? -1 : address.search(/[:/\\]/)
+					const separator = address.lastIndexOf('@', boundary < 0 ? address.length : boundary)
+					const user = separator < 0 ? address : address.slice(0, separator)
+					const server = address.slice(separator + 1)
+					if (separator < 0 || this.config.showFederatedSharesAsInternal) {
 						return t('files_sharing', 'Share with {user}', { user })
 					}
 					return t('files_sharing', 'Share with {user} on remote server {server}', { user, server })
@@ -1205,6 +1210,7 @@ export default {
 				const incomingShare = {
 					permissions: this.share.permissions,
 					shareType: this.share.type,
+					...(this.share._share.ocmContact ? { ocmContact: this.share._share.ocmContact } : {}),
 					shareWith: this.share.shareWith,
 					attributes: this.share.attributes,
 					note: this.share.note,
@@ -1240,6 +1246,9 @@ export default {
 				await this.queueUpdate(...permissionsAndAttributes)
 				// Also a ugly hack to update the updated permissions
 				for (const prop of permissionsAndAttributes) {
+					if (prop === 'attributes' && incomingShare.ocmContact) {
+						continue
+					}
 					if (prop in share && prop in this.share) {
 						try {
 							share[prop] = this.share[prop]
@@ -1295,6 +1304,7 @@ export default {
 				const resultingShare = await this.createShare({
 					path,
 					shareType: share.shareType,
+					...(share.ocmContact ? { ocmContact: share.ocmContact } : {}),
 					shareWith: share.shareWith,
 					permissions: share.permissions,
 					expireDate: share.expireDate,

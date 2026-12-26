@@ -8,6 +8,7 @@
 
 namespace OCA\FederatedFileSharing;
 
+use OC\Federation\CloudId;
 use OCP\Contacts\IManager;
 use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
@@ -80,12 +81,10 @@ class Notifier implements INotifier {
 				$notification->setIcon($this->url->getAbsoluteURL($this->url->imagePath('core', 'actions/share.svg')));
 
 				$params = $notification->getSubjectParameters();
-				$displayName = (count($params) > 3) ? $params[3] : '';
+				$ocm = $params[4] ?? false;
+				$remoteOwner = $this->createRemoteUser($params[0], $params[3] ?? '', $ocm);
 				if ($params[0] !== $params[1] && $params[1] !== null) {
-					$remoteInitiator = $this->createRemoteUser($params[0], $displayName);
-					$remoteOwner = $this->createRemoteUser($params[1]);
-					$params[3] = $remoteInitiator['name'] . '@' . $remoteInitiator['server'];
-					$params[4] = $remoteOwner['name'] . '@' . $remoteOwner['server'];
+					$remoteInitiator = $this->createRemoteUser($params[1], '', $ocm && CloudId::hasOcmServer($params[1]));
 
 					$notification->setRichSubject(
 						$l->t('You received {share} as a remote share from {user} (on behalf of {behalf})'),
@@ -100,9 +99,6 @@ class Notifier implements INotifier {
 						]
 					);
 				} else {
-					$remoteOwner = $this->createRemoteUser($params[0], $displayName);
-					$params[3] = $remoteOwner['name'] . '@' . $remoteOwner['server'];
-
 					$notification->setRichSubject(
 						$l->t('You received {share} as a remote share from {user}'),
 						[
@@ -148,15 +144,15 @@ class Notifier implements INotifier {
 	 *
 	 * @return array
 	 */
-	protected function createRemoteUser(string $cloudId, string $displayName = '') {
+	protected function createRemoteUser(string $cloudId, string $displayName = '', bool $ocm = false) {
 		try {
-			$resolvedId = $this->cloudIdManager->resolveCloudId($cloudId);
+			$resolvedId = $this->cloudIdManager->resolveCloudId($cloudId, $ocm);
 			if ($displayName === '') {
 				$displayName = $this->getDisplayName($resolvedId);
 			}
 			$user = $resolvedId->getUser();
 			$server = $resolvedId->getRemote();
-		} catch (HintException $e) {
+		} catch (HintException|\InvalidArgumentException) {
 			$user = $cloudId;
 			$displayName = ($displayName !== '') ? $displayName : $cloudId;
 			$server = '';

@@ -134,6 +134,24 @@ final class UserShareRecipientTypeTest extends TestCase {
 		$this->assertEquals(new ShareIconURL('http://localhost/index.php/avatar/user1@https%253A%2F%2Fexample.com/64', 'http://localhost/index.php/avatar/user1@https%253A%2F%2Fexample.com/64/dark'), $this->recipientType->getRecipientIcon($this->user1->getUID(), 'https://example.com'));
 	}
 
+	public function testLocalAndRemoteRecipientBoundaries(): void {
+		self::loginAsUser($this->user1->getUID());
+		$search = $this->createMock(\OCP\Collaboration\Collaborators\ISearch::class);
+		$this->overwriteService(\OCP\Collaboration\Collaborators\ISearch::class, $search);
+		$search->method('filteredSearch')->willReturn([[
+			'exact' => ['users' => [['value' => ['shareType' => 0, 'shareWith' => 'a@dept']]]],
+			'remotes' => [
+				['value' => ['shareType' => 6, 'shareWith' => 'a@dept@host']],
+				['value' => ['shareType' => 6, 'shareWith' => 'a@h/path@z', 'user' => 'a@h/path', 'server' => 'z']],
+				['value' => ['shareType' => 6, 'shareWith' => 'a@h/path@z', 'server' => 'h/path@z']],
+			],
+		], false]);
+		$results = $this->recipientType->searchRecipients(new ShareAccessContext(currentUser: $this->user1), 'a', 5, 0);
+		self::assertSame([
+			['a@dept', null], ['a@dept', 'host'], ['a@h/path', 'z'], ['a', 'h/path@z'],
+		], array_map(static fn (ShareRecipient $r) => [$r->value, $r->instance], $results));
+	}
+
 	public function testSearchRecipients(): void {
 		if (in_array(Server::get(IDBConnection::class)->getDatabaseProvider(), [IDBConnection::PLATFORM_POSTGRES, IDBConnection::PLATFORM_ORACLE], true)) {
 			$this->markTestSkipped('PostgreSQL and Oracle have unstable test results');

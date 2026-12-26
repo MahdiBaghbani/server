@@ -8,6 +8,8 @@
 namespace OCA\FederatedFileSharing\OCM;
 
 use OC\AppFramework\Http;
+use OC\Federation\CloudFederationShare;
+use OC\Federation\CloudId;
 use OC\OCM\OCMSignatoryManager;
 use OC\OCM\Rfc9421SignatoryManager;
 use OCA\FederatedFileSharing\AddressHandler;
@@ -110,7 +112,10 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 			throw new ProviderCouldNotAddShareException('Unsupported protocol for data exchange.', '', Http::STATUS_NOT_IMPLEMENTED);
 		}
 
-		[, $remote] = $this->addressHandler->splitUserRemote($share->getOwner());
+		$ocmOwner = $share instanceof CloudFederationShare ? $share->getOcmOwner() : null;
+		[$owner, $remote] = $ocmOwner === null
+			? $this->addressHandler->splitUserRemote($share->getOwner())
+			: [$ocmOwner->getUser(), $ocmOwner->getRemote()];
 
 		// for backward compatibility make sure that the remote url stored in the
 		// database ends with a trailing slash
@@ -120,7 +125,6 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 
 		$token = $share->getShareSecret();
 		$name = $share->getResourceName();
-		$owner = $share->getOwnerDisplayName() ?: $share->getOwner();
 		$shareWith = $share->getShareWith();
 		$remoteId = $share->getProviderId();
 		$sharedByFederatedId = $share->getSharedBy();
@@ -159,7 +163,7 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 			$sharedByFederatedId = $ownerFederatedId;
 		}
 
-		if ($remote && $token && $name && $owner && $remoteId && $shareWith) {
+		if ($remote && $token && $name && $owner !== '' && mb_strlen($owner) <= 255 && $remoteId && $shareWith !== '' && $shareWith !== null) {
 			if (!$this->filenameValidator->isFilenameValid($name)) {
 				throw new ProviderCouldNotAddShareException('The mountpoint name contains invalid characters.', '', Http::STATUS_BAD_REQUEST);
 			}
@@ -227,7 +231,7 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 						->setLink($link)
 						->setObject('remote_share', (string)$externalShare->getId(), $name);
 					$this->activityManager->publish($event);
-					$this->notifyAboutNewShare($shareWith, (string)$externalShare->getId(), $ownerFederatedId, $sharedByFederatedId, $name, $ownerDisplayName);
+					$this->notifyAboutNewShare($shareWith, (string)$externalShare->getId(), $ownerFederatedId, $sharedByFederatedId, $name, $ownerDisplayName, $ocmOwner !== null);
 
 					// If auto-accept is enabled, accept the share
 					if ($autoAccept) {
@@ -330,13 +334,13 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 		return $shareType === 'group' ? IShare::TYPE_GROUP : IShare::TYPE_USER;
 	}
 
-	private function notifyAboutNewShare(string $shareWith, string $shareId, $ownerFederatedId, $sharedByFederatedId, string $name, string $displayName): void {
+	private function notifyAboutNewShare(string $shareWith, string $shareId, $ownerFederatedId, $sharedByFederatedId, string $name, string $displayName, bool $ocm = false): void {
 		$notification = $this->notificationManager->createNotification();
 		$notification->setApp('files_sharing')
 			->setUser($shareWith)
 			->setDateTime(new \DateTime())
 			->setObject('remote_share', $shareId)
-			->setSubject('remote_share', [$ownerFederatedId, $sharedByFederatedId, trim($name, '/'), $displayName]);
+			->setSubject('remote_share', [$ownerFederatedId, $sharedByFederatedId, trim($name, '/'), $displayName, $ocm]);
 
 		$declineAction = $notification->createAction();
 		$declineAction->setLabel('decline')
@@ -380,7 +384,7 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 		if ($share->getShareOwner() !== $share->getSharedBy()
 			&& !$this->userManager->userExists($share->getSharedBy())) {
 			// only if share was initiated from another instance
-			[, $remote] = $this->addressHandler->splitUserRemote($share->getSharedBy());
+			[, $remote] = $this->addressHandler->splitUserRemote($share->getSharedBy(), $share->getAttributes()?->getAttribute('federation', 'ocmInitiator') === true);
 			$remoteId = $this->federatedShareProvider->getRemoteId($share);
 			$notification = $this->cloudFederationFactory->getCloudFederationNotification();
 			$notification->setMessage(
@@ -449,7 +453,7 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 		$this->verifyShare($share, $token);
 
 		if ($share->getShareOwner() !== $share->getSharedBy()) {
-			[, $remote] = $this->addressHandler->splitUserRemote($share->getSharedBy());
+			[, $remote] = $this->addressHandler->splitUserRemote($share->getSharedBy(), $share->getAttributes()?->getAttribute('federation', 'ocmInitiator') === true);
 			$remoteId = $this->federatedShareProvider->getRemoteId($share);
 			$notification = $this->cloudFederationFactory->getCloudFederationNotification();
 			$notification->setMessage(
@@ -632,6 +636,8 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 		// check if re-sharing is allowed
 		if ($share->getPermissions() & Constants::PERMISSION_SHARE) {
 			// the recipient of the initial share is now the initiator for the re-share
+			$ocmInitiator = $share->getAttributes()?->getAttribute('federation', 'ocm') === true;
+			$share->setAttributes($ocmInitiator ? $share->newAttributes()->setAttribute('federation', 'ocmInitiator', true) : null);
 			$share->setSharedBy($share->getSharedWith());
 			$share->setSharedWith($shareWith);
 			$result = $this->federatedShareProvider->create($share);
@@ -775,11 +781,10 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 
 		// if uid_owner is a local account, the request comes from the recipient
 		// if not, request comes from the instance that owns the share and recipient is the re-sharer
-		if ($this->userManager->get($share->getShareOwner()) !== null) {
-			return $share->getSharedWith();
-		} else {
-			return $share->getShareOwner();
-		}
+		$localOwner = $this->userManager->get($share->getShareOwner()) !== null;
+		$identity = $localOwner ? $share->getSharedWith() : $share->getShareOwner();
+		$marked = $share->getAttributes()?->getAttribute('federation', $localOwner ? 'ocm' : 'ocmOwner') === true;
+		return $marked ? CloudId::fromOcm($identity)->getOriginAddress() : $identity;
 	}
 
 	/**

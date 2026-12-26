@@ -8,6 +8,7 @@
 
 namespace OCA\FederatedFileSharing;
 
+use OC\Federation\CloudId;
 use OC\ServerNotAvailableException;
 use OCA\FederatedFileSharing\Events\FederatedShareAddedEvent;
 use OCA\FederatedFileSharing\OCM\StandardNotifier;
@@ -55,14 +56,28 @@ class Notifications {
 	 * @throws HintException
 	 * @throws ServerNotAvailableException
 	 */
-	public function sendRemoteShare($token, $shareWith, $name, $remoteId, $owner, $ownerFederatedId, $sharedBy, $sharedByFederatedId, $shareType, int $permissions) {
-		[$user, $remote] = $this->addressHandler->splitUserRemote($shareWith);
+	public function sendRemoteShare($token, $shareWith, $name, $remoteId, $owner, $ownerFederatedId, $sharedBy, $sharedByFederatedId, $shareType, int $permissions, bool $ocm = false) {
+		if ($ocm) {
+			$ocmShareWith = CloudId::fromOcm($shareWith);
+			$user = $ocmShareWith->getUser();
+			$remote = $ocmShareWith->getRemote();
+		} else {
+			[$user, $remote] = $this->addressHandler->splitUserRemote($shareWith);
 
-		if ($user && $remote) {
+			// A later @ can make an explicit scheme part of the user ID.
+			$preserveScheme = str_starts_with($shareWith, $user . '@https://') && str_contains($remote, '@');
+			$server = str_starts_with($remote, 'https://') && !$preserveScheme
+				? $this->addressHandler->removeProtocolFromUrl($remote)
+				: $remote;
+			$ocmShareWith = $user . '@' . $server;
+		}
+
+		if ($ocm || ($user && $remote)) {
 			$local = $this->addressHandler->generateRemoteURL();
 
 			$fields = [
 				'shareWith' => $user,
+				'ocmShareWith' => $ocmShareWith,
 				'token' => $token,
 				'name' => $name,
 				'remoteId' => $remoteId,
@@ -333,7 +348,7 @@ class Notifications {
 		}
 
 		if ($action === 'share') {
-			unset($fields['permissions']);
+			unset($fields['permissions'], $fields['ocmShareWith']);
 		}
 		unset($fields['resourceType']);
 
@@ -391,12 +406,8 @@ class Notifications {
 	protected function tryOCMEndPoint($remoteDomain, $fields, $action) {
 		switch ($action) {
 			case 'share':
-				// an OCM address has no scheme, https is assumed
-				$server = str_starts_with($remoteDomain, 'https://')
-					? $this->addressHandler->removeProtocolFromUrl($remoteDomain)
-					: $remoteDomain;
 				$share = $this->cloudFederationFactory->getCloudFederationShare(
-					$fields['shareWith'] . '@' . $server,
+					$fields['ocmShareWith'],
 					$fields['name'],
 					'',
 					$fields['remoteId'],

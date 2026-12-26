@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace OCA\CloudFederationAPI\Tests\Controller;
 
+use OC\Federation\CloudFederationShare;
 use OC\OCM\OCMSignatoryManager;
 use OCA\CloudFederationAPI\Config;
 use OCA\CloudFederationAPI\Controller\RequestHandlerController;
@@ -52,6 +53,7 @@ class RequestHandlerControllerTest extends TestCase {
 	private ICloudIdManager&MockObject $cloudIdManager;
 	private IOCMDiscoveryService&MockObject $ocmDiscoveryService;
 	private RequestHandlerController $controller;
+	private string $baseUrl = 'https://local.example';
 
 	/** @var list<Event> */
 	private array $dispatchedEvents = [];
@@ -92,13 +94,15 @@ class RequestHandlerControllerTest extends TestCase {
 				$this->dispatchedEvents[] = $event;
 			});
 
+		$urlGenerator = $this->createMock(IURLGenerator::class);
+		$urlGenerator->method('getBaseUrl')->willReturnCallback(fn () => $this->baseUrl);
 		$this->controller = new RequestHandlerController(
 			'cloud_federation_api',
 			$this->createMock(IRequest::class),
 			$this->createMock(LoggerInterface::class),
 			$this->userManager,
 			$this->createMock(IGroupManager::class),
-			$this->createMock(IURLGenerator::class),
+			$urlGenerator,
 			$this->providerManager,
 			$this->config,
 			$this->dispatcher,
@@ -157,6 +161,59 @@ class RequestHandlerControllerTest extends TestCase {
 			'shareType' => 'user',
 			'shareWith' => 'bob',
 		], $auditEvents[0]->getParameters());
+	}
+
+	#[\PHPUnit\Framework\Attributes\TestWith(['É@https://issuer.example/realms/x', 'local.example', true])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['alice', 'local.example/path@z', false])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['a@issuer/realm', 'local.example:8443', true, 'local.example:8443/cloud'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['alice', 'https://local.example/cloud', false, 'local.example/cloud'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['alice', 'https://local.example/cloud@local.example', false, 'local.example/cloud@local.example'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['alice', 'local_cloud', false])]
+	public function testIncomingOcmRecipientAndSender(string $user, string $server, bool $ocm, ?string $base = null): void {
+		$this->config->method('getSupportedShareTypes')->willReturn(['user']);
+		$base ??= $server;
+		$this->baseUrl = 'https://' . $base;
+		$address = $user . '@' . $server;
+		$this->cloudIdManager->method('removeProtocolFromUrl')->with($this->baseUrl)->willReturn($base);
+		$this->cloudIdManager->expects($this->once())->method('resolveCloudId')->with($address, $ocm)
+			->willReturn(new \OC\Federation\CloudId($address, $user, $this->baseUrl));
+		$this->userManager->method('getUserNameFromLoginName')->with($user)->willReturn($user);
+		$this->userManager->method('userExists')->with($user)->willReturn(true);
+		$this->factory->method('getCloudFederationShare')->willReturnCallback(
+			static fn ($target, $name, $description, $id, $owner, $display, $sender, $senderDisplay)
+				=> new CloudFederationShare($target, $name, $description, $id, $owner, $display, $sender, $senderDisplay)
+		);
+		$this->provider->expects($this->once())->method('shareReceived')->with(self::callback(
+			static fn (ICloudFederationShare $share) => $share->getShareWith() === $user
+				&& $share->getOwner() === 'a@issuer/realm@remote.example'
+				&& $share instanceof CloudFederationShare && $share->getOcmOwner()?->getUser() === 'a@issuer/realm'
+				&& $share->getSharedBy() === 'sender@other.example'
+				&& $share->getSharedByDisplayName() === 'Sender'
+		));
+		$response = $this->controller->addShare(
+			$address, 'file.txt', null, '12', 'a@issuer/realm@remote.example', 'Owner',
+			'legacy@remote.example', 'Legacy', ['name' => 'webdav', 'options' => ['sharedSecret' => 'secret']],
+			'user', 'file', 'sender@other.example', 'Sender',
+		);
+		self::assertSame(Http::STATUS_CREATED, $response->getStatus());
+	}
+
+	#[\PHPUnit\Framework\Attributes\TestWith([true])]
+	#[\PHPUnit\Framework\Attributes\TestWith([false])]
+	public function testOcmOwnerOriginIsCheckedAgainstSignedBody(bool $sameOwner): void {
+		$owner = 'a@issuer/realm@remote.example:8443';
+		$request = $this->createMock(IIncomingSignedRequest::class);
+		$request->method('getBody')->willReturn(json_encode(['owner' => $sameOwner ? $owner : 'a@issuer']));
+		$request->method('getOrigin')->willReturn('issuer');
+		$origin = self::callback(static fn (string $identity) => \OC\Federation\CloudIdManager::resolveLegacyCloudId($identity)->getRemote() === 'https://remote.example:8443');
+		$this->ocmDiscoveryService->expects($this->once())->method('getIncomingSignedRequest')->with($origin)->willReturn($request);
+		$this->ocmDiscoveryService->expects($sameOwner ? $this->once() : $this->never())->method('confirmRequestOrigin')
+			->with('issuer', $origin)
+			->willThrowException(new IncomingRequestException('wrong origin'));
+		$this->provider->expects($this->never())->method('shareReceived');
+		$response = $this->controller->addShare('bob@local.example', 'file', null, '12', $owner, null,
+			null, null, ['name' => 'webdav', 'options' => ['sharedSecret' => 'secret']], 'user', 'file', $owner);
+		self::assertSame(Http::STATUS_BAD_REQUEST, $response->getStatus());
 	}
 
 	public function testAddShareWithMissingArgumentsDoesNotLog(): void {

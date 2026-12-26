@@ -19,7 +19,7 @@ interface ICloudFederationFactory {
 	/**
 	 * get a CloudFederationShare Object to prepare a share you want to send
 	 *
-	 * @param string $shareWith
+	 * @param string|ICloudId $shareWith Accepts a resolved ICloudId since 36.0.0
 	 * @param string $name resource name (e.g. document.odt)
 	 * @param string $description share description (optional)
 	 * @param string $providerId resource UID on the provider side

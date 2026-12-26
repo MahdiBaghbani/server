@@ -2255,7 +2255,21 @@ class ShareAPIControllerTest extends TestCase {
 	}
 
 	#[Group('DB')]
-	public function testCreateShareRemote(): void {
+	#[\PHPUnit\Framework\Attributes\TestWith(['user@example.org', null, false])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['Ä@https://issuer/realm@cloud.example', 'selected', true])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['Ä@https://issuer/realm@cloud.example', 'removed', false])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['ä@https://issuer/realm@cloud.example', 'selected', false])]
+	public function testCreateShareRemote(string $id, ?string $contact, bool $ocm): void {
+		if ($contact !== null) {
+			$contact = \OC\Collaboration\Collaborators\RemotePlugin::ocmContactId('book', $contact, $id);
+			$contacts = $this->createMock(\OCP\Contacts\IManager::class);
+			$contacts->method('search')->willReturn([[
+				'addressbook-key' => 'book', 'UID' => 'selected', 'FN' => 'Contact',
+				'CLOUD' => [['value' => 'Ä@https://issuer/realm@cloud.example', 'X-OCM' => '1']],
+			]]);
+			$this->overwriteService(\OCP\Contacts\IManager::class, $contacts);
+		}
+
 		$share = $this->newShare();
 		$this->shareManager->method('newShare')->willReturn($share);
 
@@ -2288,7 +2302,7 @@ class ShareAPIControllerTest extends TestCase {
 			->getMock();
 
 		[$userFolder, $path] = $this->getNonSharedUserFile();
-		$this->rootFolder->expects($this->exactly(2))
+		$this->rootFolder->expects($this->exactly($contact !== null && !$ocm ? 1 : 2))
 			->method('getUserFolder')
 			->with('currentUser')
 			->willReturn($userFolder);
@@ -2306,8 +2320,15 @@ class ShareAPIControllerTest extends TestCase {
 			->method('lock')
 			->with(ILockingProvider::LOCK_SHARED);
 
-		$this->shareManager->method('createShare')
-			->with($this->callback(function (IShare $share) use ($path) {
+		if ($contact !== null && !$ocm) {
+			$this->shareManager->expects($this->never())->method('createShare');
+			$this->expectException(OCSBadRequestException::class);
+			$ocs->createShare('valid-path', Constants::PERMISSION_ALL, IShare::TYPE_REMOTE, $id, ocmContact: $contact);
+			return;
+		}
+
+		$this->shareManager->expects($this->once())->method('createShare')
+			->with($this->callback(function (IShare $share) use ($path, $id, $ocm) {
 				return $share->getNode() === $path
 					&& $share->getPermissions() === (
 						Constants::PERMISSION_ALL
@@ -2315,13 +2336,14 @@ class ShareAPIControllerTest extends TestCase {
 						& ~Constants::PERMISSION_CREATE
 					)
 					&& $share->getShareType() === IShare::TYPE_REMOTE
-					&& $share->getSharedWith() === 'user@example.org'
+					&& $share->getSharedWith() === $id
+					&& ($share->getAttributes()?->getAttribute('federation', 'ocm') === true) === $ocm
 					&& $share->getSharedBy() === 'currentUser';
 			}))
 			->willReturnArgument(0);
 
 		$expected = new DataResponse([]);
-		$result = $ocs->createShare('valid-path', Constants::PERMISSION_ALL, IShare::TYPE_REMOTE, 'user@example.org');
+		$result = $ocs->createShare('valid-path', Constants::PERMISSION_ALL, IShare::TYPE_REMOTE, $id, ocmContact: $contact);
 
 		$this->assertInstanceOf(get_class($expected), $result);
 		$this->assertEquals($expected->getData(), $result->getData());
@@ -4590,7 +4612,10 @@ class ShareAPIControllerTest extends TestCase {
 	}
 
 	#[Group('DB')]
-	public function testFormatShareWithFederatedShareWithAtInUsername(): void {
+	#[\PHPUnit\Framework\Attributes\TestWith(['recipient@domain.com@remoteserver.com', 'remoteserver.com', false])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['a@issuer/path@host', 'issuer/path@host', false])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['a@issuer/path@host', 'host', true])]
+	public function testFormatShareWithFederatedShareWithAtInUsername(string $address, string $serverName, bool $ocm): void {
 		$nodeId = 12;
 		$nodePath = '/test.txt';
 
@@ -4617,7 +4642,7 @@ class ShareAPIControllerTest extends TestCase {
 		$share = $this->createShare(
 			1,
 			IShare::TYPE_REMOTE,
-			'recipient@domain.com@remoteserver.com',
+			$address,
 			'sender@testserver.com',
 			'shareOwner',
 			$node,
@@ -4626,7 +4651,8 @@ class ShareAPIControllerTest extends TestCase {
 			null,
 			2,
 			$nodePath,
-			$nodeId
+			$nodeId,
+			attributes: $ocm ? $this->newShare()->newAttributes()->setAttribute('federation', 'ocm', true) : null,
 		);
 
 		$this->previewManager->method('isAvailable')->with($node)->willReturn(false);
@@ -4640,7 +4666,6 @@ class ShareAPIControllerTest extends TestCase {
 			->willReturnArgument(0);
 		$this->rootFolder->method('getUserFolder')->with($this->currentUser)->willReturn($userFolder);
 
-		$serverName = 'remoteserver.com';
 		$this->trustedServers->method('isTrustedServer')
 			->with($serverName)
 			->willReturn(true);
@@ -4648,6 +4673,21 @@ class ShareAPIControllerTest extends TestCase {
 		$result = $this->invokePrivate($this->ocs, 'formatShare', [$share]);
 
 		$this->assertTrue($result['is_trusted_server']);
+	}
+
+	#[Group('DB')]
+	#[\PHPUnit\Framework\Attributes\TestWith(['ocm'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['ocmInitiator'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['ocmOwner'])]
+	public function testClientCannotSetOrRemoveOcmGrammar(string $key): void {
+		$share = $this->newShare()->setShareType(IShare::TYPE_REMOTE);
+		$this->shareManager->method('newShare')->willReturn($this->newShare());
+		$attributes = json_encode([['scope' => 'federation', 'key' => $key, 'value' => true]]);
+		$this->invokePrivate($this->ocs, 'setShareAttributes', [$share, $attributes]);
+		self::assertNull($share->getAttributes()?->getAttribute('federation', $key));
+		$share->setAttributes($share->newAttributes()->setAttribute('federation', $key, true));
+		$this->invokePrivate($this->ocs, 'setShareAttributes', [$share, '[]']);
+		self::assertTrue($share->getAttributes()?->getAttribute('federation', $key));
 	}
 
 	public function testOwnerCanAlwaysDownload(): void {

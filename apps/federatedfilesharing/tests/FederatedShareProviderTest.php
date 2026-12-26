@@ -25,6 +25,7 @@ use OCP\Federation\ICloudFederationProviderManager;
 use OCP\Federation\ICloudIdManager;
 use OCP\Files\File;
 use OCP\Files\IRootFolder;
+use OCP\Files\Mount\IMountPoint;
 use OCP\Files\Storage\IStorage;
 use OCP\IAppConfig;
 use OCP\ICacheFactory;
@@ -220,8 +221,7 @@ class FederatedShareProviderTest extends \Test\TestCase {
 		$this->assertEquals($expirationDate, $share->getExpirationDate());
 	}
 
-	public function testCreateSameNameAsMountedFederatedShare(): void {
-		// shareOwner has a federated share mounted at /myFile, but the shared node is another one with the same name
+	private function insertMountedShare(string $owner): void {
 		$qb = $this->connection->getQueryBuilder();
 		$qb->insert('share_external')
 			->values([
@@ -230,13 +230,47 @@ class FederatedShareProviderTest extends \Test\TestCase {
 				'remote_id' => $qb->createNamedParameter('10'),
 				'refresh_token' => $qb->createNamedParameter('remoteToken'),
 				'name' => $qb->createNamedParameter('/myFile'),
-				'owner' => $qb->createNamedParameter('remoteOwner'),
+				'owner' => $qb->createNamedParameter($owner),
 				'user' => $qb->createNamedParameter('shareOwner'),
 				'mountpoint' => $qb->createNamedParameter('/myFile'),
 				'mountpoint_hash' => $qb->createNamedParameter(md5('/myFile')),
 				'accepted' => $qb->createNamedParameter(1, IQueryBuilder::PARAM_INT),
 			])
 			->executeStatement();
+	}
+
+	public function testReshareKeepsOpaqueOwnerOnPermissionChange(): void {
+		$this->insertMountedShare('a@issuer/realm');
+		try {
+			$mount = $this->createMock(IMountPoint::class);
+			$mount->method('getMountPoint')->willReturn('/shareOwner/files/myFile/');
+			$storage = $this->createMock(ExternalStorage::class);
+			$storage->method('instanceOfStorage')->willReturn(true);
+			$node = $this->createMock(File::class);
+			$node->method('getId')->willReturn(42);
+			$node->method('getMountPoint')->willReturn($mount);
+			$node->method('getInternalPath')->willReturn('');
+			$node->method('getStorage')->willReturn($storage);
+			$this->tokenHandler->method('generateToken')->willReturn('temporary');
+			$this->notifications->method('requestReShare')->willReturn(['token', '20']);
+			$this->addressHandler->method('splitUserRemote')->willReturnCallback(Server::get(AddressHandler::class)->splitUserRemote(...));
+			$share = $this->shareManager->newShare()->setSharedWith('user@server.com')
+				->setSharedBy('shareOwner')->setShareOwner('shareOwner')->setPermissions(1)
+				->setShareType(IShare::TYPE_REMOTE)->setNode($node);
+			$created = $this->provider->create($share);
+			self::assertSame('a@issuer/realm@remote.test', $created->getShareOwner());
+			$this->notifications->expects($this->once())->method('sendPermissionChange')
+				->with('https://remote.test', '20', 'token', 3);
+			$created->setPermissions(3);
+			$this->provider->update($created);
+		} finally {
+			$this->connection->getQueryBuilder()->delete('share_external')->executeStatement();
+		}
+	}
+
+	public function testCreateSameNameAsMountedFederatedShare(): void {
+		// shareOwner has a federated share mounted at /myFile, but the shared node is another one with the same name
+		$this->insertMountedShare('remoteOwner');
 
 		$share = $this->shareManager->newShare();
 
@@ -456,6 +490,111 @@ class FederatedShareProviderTest extends \Test\TestCase {
 		}
 
 		$share->getId();
+	}
+
+	public function testOcmShareColumnCountsCharacters(): void {
+		$node = $this->createMock(File::class);
+		$node->method('getId')->willReturn(42);
+		$this->tokenHandler->method('generateToken')->willReturn('token');
+		$this->addressHandler->method('generateRemoteURL')->willReturn('https://local.example');
+		$this->notifications->expects($this->once())->method('sendRemoteShare')->willReturn(true);
+		$id = str_repeat('é', 250) . '@host';
+		$share = $this->shareManager->newShare();
+		$share->setSharedWith($id)->setSharedBy('owner')->setShareOwner('owner')
+			->setShareType(IShare::TYPE_REMOTE)->setPermissions(1)->setNode($node);
+		$share->setAttributes($share->newAttributes()->setAttribute('federation', 'ocm', true));
+		self::assertSame($id, $this->provider->create($share)->getSharedWith());
+		$share->setSharedWith('x' . $id);
+		$this->expectException(\InvalidArgumentException::class);
+		$this->provider->create($share);
+	}
+
+	public function testReloadAndDeleteOcmShareAlongsideLegacyAddress(): void {
+		$node = $this->createMock(File::class);
+		$node->method('getId')->willReturn(42);
+		$node->method('getName')->willReturn('file');
+		$this->addressHandler->method('generateRemoteURL')->willReturn('https://local.example');
+		$handler = Server::get(AddressHandler::class);
+		$this->addressHandler->method('splitUserRemote')->willReturnCallback($handler->splitUserRemote(...));
+		$this->tokenHandler->method('generateToken')->willReturn('token');
+		$this->notifications->expects($this->exactly(2))->method('sendRemoteShare')->willReturn(true);
+		$id = 'A@issuer.example/realm@cloud.example';
+		$share = $this->shareManager->newShare();
+		$share->setSharedWith($id)->setSharedBy('owner')->setShareOwner('owner')
+			->setShareType(IShare::TYPE_REMOTE)->setPermissions(1)->setNode($node);
+		$legacy = $this->provider->create($share);
+		self::assertNull($legacy->getAttributes());
+
+		$share->setAttributes($share->newAttributes()->setAttribute('federation', 'ocm', true));
+		$created = $this->provider->create($share);
+		$stored = $this->provider->getShareById($created->getId());
+		self::assertSame($id, $stored->getSharedWith());
+		self::assertTrue($stored->getAttributes()?->getAttribute('federation', 'ocm'));
+		$this->notifications->expects($this->once())->method('sendPermissionChangeToRecipient')
+			->with('https://cloud.example', $stored->getId(), 3);
+		$stored->setPermissions(3);
+		$this->provider->update($stored);
+		$stored = $this->provider->getShareById($stored->getId());
+		self::assertTrue($stored->getAttributes()?->getAttribute('federation', 'ocm'));
+		$this->notifications->expects($this->once())->method('sendRemoteUnShare')
+			->with('https://cloud.example', $stored->getId(), 'token', 'file');
+		$share->setSharedWith('A@issuer.example/realm@CLOUD.example');
+		try {
+			$this->provider->create($share);
+			self::fail('Duplicate OCM share accepted');
+		} catch (\Exception $e) {
+			self::assertStringContainsString('already shared', $e->getMessage());
+		}
+		$this->provider->delete($stored);
+		self::assertSame($id, $this->provider->getShareById($legacy->getId())->getSharedWith());
+	}
+
+	public function testDistinctOcmRecipientsAndFailedDelivery(): void {
+		$node = $this->createMock(File::class);
+		$node->method('getId')->willReturn(42);
+		$this->tokenHandler->method('generateToken')->willReturn('token');
+		$this->addressHandler->method('generateRemoteURL')->willReturn('https://local.example');
+		$this->notifications->expects($this->exactly(4))->method('sendRemoteShare')->willReturn(true, true, true, false);
+		$share = $this->shareManager->newShare();
+		$share->setSharedBy('owner')->setShareOwner('owner')
+			->setShareType(IShare::TYPE_REMOTE)->setPermissions(1)->setNode($node);
+		$share->setAttributes($share->newAttributes()->setAttribute('federation', 'ocm', true));
+		$ids = ['A@host', 'a@host', 'a@host:8443'];
+		foreach ($ids as $id) {
+			$share->setSharedWith($id);
+			self::assertSame($id, $this->provider->create($share)->getSharedWith());
+		}
+		$share->setSharedWith('a@issuer/realm@host');
+		try {
+			$this->provider->create($share);
+			self::fail('Failed delivery reported as successful');
+		} catch (\Exception $e) {
+			self::assertStringContainsString('could not find', $e->getMessage());
+		}
+		self::assertEqualsCanonicalizing($ids, array_map(static fn (IShare $share) => $share->getSharedWith(), $this->provider->getSharesByPath($node)));
+	}
+
+	#[\PHPUnit\Framework\Attributes\TestWith(['{'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['[null,["federation"],[{},"ocm",true]]'])]
+	public function testCaseSensitiveProviderPathsAndMalformedAttributes(string $attributes): void {
+		$node = $this->createMock(File::class);
+		$node->method('getId')->willReturn(42);
+		$this->tokenHandler->method('generateToken')->willReturn('token');
+		$this->addressHandler->method('generateRemoteURL')->willReturn('https://local.example');
+		$this->notifications->expects($this->exactly(2))->method('sendRemoteShare')->willReturn(true);
+		$share = $this->shareManager->newShare();
+		$share->setSharedBy('owner')->setShareOwner('owner')->setShareType(IShare::TYPE_REMOTE)
+			->setPermissions(1)->setNode($node)->setSharedWith('a@host/Docs');
+		$original = $this->provider->create($share);
+		$qb = $this->connection->getQueryBuilder();
+		$qb->update('share')->set('attributes', $qb->createNamedParameter($attributes))
+			->where($qb->expr()->eq('id', $qb->createNamedParameter($original->getId())))->executeStatement();
+		self::assertNull($this->provider->getShareById($original->getId())->getAttributes());
+		$share->setSharedWith('a@HOST/docs');
+		self::assertSame('a@HOST/docs', $this->provider->create($share)->getSharedWith());
+		$share->setSharedWith('a@HOST/Docs');
+		$this->expectExceptionMessage('already shared');
+		$this->provider->create($share);
 	}
 
 	public function testCreateAlreadyShared(): void {

@@ -7,6 +7,7 @@
 
 namespace OC\Collaboration\Collaborators;
 
+use OC\Federation\CloudId;
 use OCA\Federation\TrustedServers;
 use OCP\Collaboration\Collaborators\ISearchPlugin;
 use OCP\Collaboration\Collaborators\ISearchResult;
@@ -43,89 +44,104 @@ class RemotePlugin implements ISearchPlugin {
 		$resultType = new SearchResultType('remotes');
 
 		// Search in contacts
-		$addressBookContacts = $this->contactsManager->search($search, ['CLOUD', 'FN', 'EMAIL'], [
+		$addressBookContacts = $this->contactsManager->search(mb_strcut($search, 0, 254), ['CLOUD', 'FN', 'EMAIL'], [
+			'types' => true,
 			'limit' => $limit,
 			'offset' => $offset,
 			'enumeration' => false,
 			'fullmatch' => false,
 		]);
+		if ($offset === 0 && str_contains($search, '@')) {
+			// A marked address outside this page must still take precedence over a synthetic result.
+			foreach (self::matchingOcmContacts($this->contactsManager, $search) as $contact) {
+				$addressBookContacts[] = $contact;
+			}
+		}
+		$seen = [];
+		$lowerSearch = strtolower($search);
 		foreach ($addressBookContacts as $contact) {
 			if (isset($contact['isLocalSystemBook']) || isset($contact['isVirtualAddressbook'])) {
 				continue;
 			}
-			if (isset($contact['CLOUD'])) {
-				$cloudIds = $contact['CLOUD'];
-				if (is_string($cloudIds)) {
-					$cloudIds = [$cloudIds];
+			$emails = [];
+			foreach ((array)($contact['EMAIL'] ?? []) as $email) {
+				$email = is_array($email) ? ($email['value'] ?? null) : $email;
+				if (is_string($email) && $email !== '') {
+					$emails[] = $email;
 				}
-				$lowerSearch = strtolower($search);
-				foreach ($cloudIds as $cloudId) {
-					$cloudIdType = '';
-					if (\is_array($cloudId)) {
-						$cloudIdData = $cloudId;
-						$cloudId = $cloudIdData['value'];
-						$cloudIdType = $cloudIdData['type'];
-					}
-					try {
+			}
+			$contactMatch = strtolower($contact['FN'] ?? '') === $lowerSearch
+				|| in_array($lowerSearch, array_map('strtolower', $emails), true);
+			foreach ((array)($contact['CLOUD'] ?? []) as $entry) {
+				$cloudId = is_array($entry) ? ($entry['value'] ?? null) : $entry;
+				if (!is_string($cloudId) || !isset($contact['UID'])) {
+					continue;
+				}
+				$marked = self::isOcmValue($entry);
+				if ($marked && $cloudId === $search) {
+					$searchResult->markExactIdMatch($resultType);
+				}
+				$ocm = $marked && !$this->isLegacyProviderUrl($cloudId);
+				try {
+					if ($ocm) {
+						if (!isset($contact['addressbook-key']) || mb_strlen($cloudId) > 255) {
+							continue;
+						}
+						$target = CloudId::fromOcm($cloudId);
+						$remoteUser = $target->getUser();
+						$serverUrl = $this->cloudIdManager->removeProtocolFromUrl($target->getRemote(), true);
+					} else {
 						[$remoteUser, $serverUrl] = $this->splitUserRemote($cloudId);
-					} catch (\InvalidArgumentException $e) {
+					}
+				} catch (\InvalidArgumentException) {
+					continue;
+				}
+
+				if ($marked && isset($contact['addressbook-key'])) {
+					$selection = self::ocmContactId($contact['addressbook-key'], $contact['UID'], $cloudId);
+					if (isset($seen[$selection])) {
 						continue;
 					}
-
-					$localUser = $this->userManager->get($remoteUser);
-					if ($localUser !== null && $localUser->isEnabled() && $remoteUser !== $this->userId && $cloudId === $localUser->getCloudId()) {
-						$result['wide'][] = [
-							'label' => $contact['FN'],
-							'uuid' => $contact['UID'],
-							'value' => [
-								'shareType' => IShare::TYPE_USER,
-								'shareWith' => $remoteUser
-							],
-							'shareWithDisplayNameUnique' => $contact['EMAIL'] !== null && $contact['EMAIL'] !== '' ? $contact['EMAIL'] : $contact['UID'],
-						];
-					}
-
-					$emailMatch = false;
-					if (isset($contact['EMAIL'])) {
-						$emails = is_array($contact['EMAIL']) ? $contact['EMAIL'] : [$contact['EMAIL']];
-						foreach ($emails as $email) {
-							if (is_string($email) && strtolower($email) === $lowerSearch) {
-								$emailMatch = true;
-								break;
-							}
-						}
-					}
-					if ($emailMatch || strtolower($contact['FN']) === $lowerSearch || strtolower($cloudId) === $lowerSearch) {
-						if (strtolower($cloudId) === $lowerSearch) {
-							$searchResult->markExactIdMatch($resultType);
-						}
-						$result['exact'][] = [
-							'label' => $contact['FN'] . " ($cloudId)",
-							'uuid' => $contact['UID'],
-							'name' => $contact['FN'],
-							'type' => $cloudIdType,
-							'value' => [
-								'shareType' => IShare::TYPE_REMOTE,
-								'shareWith' => $cloudId,
-								'server' => $serverUrl,
-								'isTrustedServer' => $this->trustedServers?->isTrustedServer($serverUrl) ?? false,
-							],
-						];
-					} else {
-						$result['wide'][] = [
-							'label' => $contact['FN'] . " ($cloudId)",
-							'uuid' => $contact['UID'],
-							'name' => $contact['FN'],
-							'type' => $cloudIdType,
-							'value' => [
-								'shareType' => IShare::TYPE_REMOTE,
-								'shareWith' => $cloudId,
-								'server' => $serverUrl,
-								'isTrustedServer' => $this->trustedServers?->isTrustedServer($serverUrl) ?? false,
-							],
-						];
-					}
+					$seen[$selection] = true;
 				}
+
+				$localUser = $ocm ? null : $this->userManager->get($remoteUser);
+				if ($localUser !== null && $localUser->isEnabled() && $remoteUser !== $this->userId && $cloudId === $localUser->getCloudId()) {
+					$result['wide'][] = [
+						'label' => $contact['FN'],
+						'uuid' => $contact['UID'],
+						'value' => [
+							'shareType' => IShare::TYPE_USER,
+							'shareWith' => $remoteUser,
+						],
+						'shareWithDisplayNameUnique' => $emails[0] ?? $contact['UID'],
+					];
+				}
+
+				$idMatch = $ocm
+					? str_starts_with($search, $remoteUser . '@') && strtolower($cloudId) === $lowerSearch
+					: strtolower($cloudId) === $lowerSearch;
+				if ($idMatch) {
+					$searchResult->markExactIdMatch($resultType);
+				}
+				$suggestion = [
+					'label' => $contact['FN'] . " ($cloudId)",
+					'uuid' => $contact['UID'],
+					'name' => $contact['FN'],
+					'type' => $entry['type'] ?? '',
+					'value' => [
+						'shareType' => IShare::TYPE_REMOTE,
+						'shareWith' => $cloudId,
+						'server' => $serverUrl,
+						'isTrustedServer' => $this->trustedServers?->isTrustedServer($serverUrl) ?? false,
+					],
+				];
+				if ($ocm) {
+					$suggestion['value']['user'] = $remoteUser;
+					$suggestion['value']['ocmContact'] = $selection;
+					$suggestion['shareWithDisplayNameUnique'] = $cloudId;
+				}
+				$result[$contactMatch || $idMatch ? 'exact' : 'wide'][] = $suggestion;
 			}
 		}
 
@@ -159,6 +175,58 @@ class RemotePlugin implements ISearchPlugin {
 		$searchResult->addResultSet($resultType, $result['wide'], $result['exact']);
 
 		return true;
+	}
+
+	private static function isOcmValue(mixed $entry): bool {
+		return is_array($entry) && ($entry['X-OCM'] ?? null) === '1';
+	}
+
+	private function isLegacyProviderUrl(string $address): bool {
+		// Older Contacts versions also marked providers installed in a subfolder.
+		$separator = strrpos($address, '@');
+		if ($separator === false || $separator > strcspn($address, ':/\\')) {
+			return false;
+		}
+		$remote = substr($address, $separator + 1);
+		if (!str_contains($remote, '/') || !mb_check_encoding($remote, 'UTF-8') || preg_match('/[?#\\\\\x00-\x20\x7f]/', $remote)) {
+			return false;
+		}
+		return CloudId::isValidOcmServer(explode('/', $this->cloudIdManager->removeProtocolFromUrl($remote), 2)[0]);
+	}
+
+	public static function ocmContactId(string $book, string $uid, string $address): string {
+		return 'ocm:' . hash('sha256', json_encode([$book, $uid, $address], JSON_THROW_ON_ERROR));
+	}
+
+	public static function isOcmContact(IManager $contactsManager, string $selection, string $address): bool {
+		foreach (self::matchingOcmContacts($contactsManager, $address) as $contact) {
+			if (self::ocmContactId($contact['addressbook-key'], $contact['UID'], $address) === $selection) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static function matchingOcmContacts(IManager $contactsManager, string $address): \Generator {
+		$contacts = $contactsManager->search(mb_strcut($address, 0, 254), ['CLOUD'], [
+			'types' => true,
+			'strict_search' => true,
+			'escape_like_param' => false,
+			'enumeration' => false,
+			'fullmatch' => false,
+		]);
+		foreach ($contacts as $contact) {
+			if (!isset($contact['addressbook-key'], $contact['UID']) || isset($contact['isLocalSystemBook']) || isset($contact['isVirtualAddressbook'])) {
+				continue;
+			}
+			foreach ((array)($contact['CLOUD'] ?? []) as $entry) {
+				if (self::isOcmValue($entry) && ($entry['value'] ?? null) === $address) {
+					$contact['CLOUD'] = [$entry];
+					yield $contact;
+					break;
+				}
+			}
+		}
 	}
 
 	/**

@@ -9,10 +9,13 @@ namespace OC\Federation;
 
 use OCP\Constants;
 use OCP\Federation\ICloudFederationShare;
+use OCP\Federation\ICloudId;
 use OCP\OCM\Permissions;
 use OCP\Share\IShare;
 
 class CloudFederationShare implements ICloudFederationShare {
+	private ?ICloudId $recipient = null;
+	private ?CloudId $ocmOwner = null;
 	private $share = [
 		'shareWith' => '',
 		'shareType' => '',
@@ -32,11 +35,11 @@ class CloudFederationShare implements ICloudFederationShare {
 	/**
 	 * get a CloudFederationShare Object to prepare a share you want to send
 	 *
-	 * @param string $shareWith
+	 * @param string|ICloudId $shareWith
 	 * @param string $name resource name (e.g. document.odt)
 	 * @param string $description share description (optional)
 	 * @param string $providerId resource UID on the provider side
-	 * @param string $owner provider specific UID of the user who owns the resource
+	 * @param string|CloudId $owner provider specific UID of the user who owns the resource
 	 * @param string $ownerDisplayName display name of the user who shared the item
 	 * @param string $sharedBy provider specific UID of the user who shared the resource
 	 * @param string $sharedByDisplayName display name of the user who shared the resource
@@ -62,7 +65,8 @@ class CloudFederationShare implements ICloudFederationShare {
 		$webdavUri = '',
 		int $permissions = Constants::PERMISSION_READ,
 	) {
-		$this->setShareWith($shareWith);
+		$this->setShareWith($shareWith instanceof ICloudId ? $shareWith->getId() : $shareWith);
+		$this->recipient = $shareWith instanceof ICloudId ? $shareWith : null;
 		$this->setResourceName($name);
 		$this->setDescription($description);
 		$this->setProviderId($providerId);
@@ -103,7 +107,12 @@ class CloudFederationShare implements ICloudFederationShare {
 	 */
 	#[\Override]
 	public function setShareWith($user) {
+		$this->recipient = null;
 		$this->share['shareWith'] = $user;
+	}
+
+	public function getRecipient(): ?ICloudId {
+		return $this->recipient;
 	}
 
 	/**
@@ -157,13 +166,18 @@ class CloudFederationShare implements ICloudFederationShare {
 	/**
 	 * set owner UID
 	 *
-	 * @param string $owner
+	 * @param string|CloudId $owner
 	 *
 	 * @since 14.0.0
 	 */
 	#[\Override]
 	public function setOwner($owner) {
-		$this->share['owner'] = $owner;
+		$this->ocmOwner = $owner instanceof CloudId ? $owner : null;
+		$this->share['owner'] = $this->ocmOwner?->getId() ?? $owner;
+	}
+
+	public function getOcmOwner(): ?CloudId {
+		return $this->ocmOwner;
 	}
 
 	/**

@@ -11,6 +11,7 @@ use OCP\Constants;
 use OCP\Federation\ICloudFederationFactory;
 use OCP\Federation\ICloudFederationNotification;
 use OCP\Federation\ICloudFederationShare;
+use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
 use OCP\IURLGenerator;
 use OCP\OCM\Exceptions\OCMArgumentException;
@@ -29,7 +30,7 @@ class CloudFederationFactory implements ICloudFederationFactory {
 	/**
 	 * get a CloudFederationShare Object to prepare a share you want to send
 	 *
-	 * @param string $shareWith
+	 * @param string|ICloudId $shareWith
 	 * @param string $name resource name (e.g. document.odt)
 	 * @param string $description share description (optional)
 	 * @param string $providerId resource UID on the provider side
@@ -51,7 +52,7 @@ class CloudFederationFactory implements ICloudFederationFactory {
 		$remoteDomain = null;
 
 		try {
-			$cloudId = $this->cloudIdManager->resolveCloudId($shareWith);
+			$cloudId = $shareWith instanceof ICloudId ? $shareWith : $this->cloudIdManager->resolveCloudId($shareWith);
 			$remoteDomain = $cloudId->getRemote();
 
 			try {
