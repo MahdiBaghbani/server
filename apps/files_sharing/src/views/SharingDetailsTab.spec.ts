@@ -4,7 +4,9 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import SharingInput from '../components/SharingInput.vue'
 import SharingDetailsTab from './SharingDetailsTab.vue'
+import ShareDetails from '../mixins/ShareDetails.js'
 import SharesMixin from '../mixins/SharesMixin.js'
 import Config from '../services/ConfigService.ts'
 
@@ -56,6 +58,73 @@ function buildContext(overrides: Partial<Ctx> = {}) {
 async function callSaveShare(ctx: Ctx) {
 	return SharingDetailsTab.methods.saveShare.call(ctx)
 }
+
+describe('SharingDetailsTab remote recipients', () => {
+	beforeEach(() => {
+		vi.stubGlobal('t', (_app: string, text: string, vars: Record<string, string>) => text.replace('{user}', vars.user).replace('{server}', vars.server))
+	})
+
+	afterEach(() => {
+		vi.unstubAllGlobals()
+	})
+
+	it('submits the selected contact with the unmodified address', async () => {
+		const shareWith = 'É@https://issuer.example/realm@cloud.example'
+		const ocmContact = 'ocm:' + 'a'.repeat(64)
+		const selection = SharingInput.methods.formatForMultiselect.call({
+			config: {},
+			shareTypeToIcon: SharingInput.methods.shareTypeToIcon,
+		}, { uuid: 'card', value: { shareType: 6, shareWith, ocmContact } })
+		expect(selection.user).toBe('card')
+		const share = ShareDetails.methods.mapShareRequestToShareObject({ ...selection, permissions: 1 })
+		const marker = { scope: 'federation', key: 'ocm', value: true }
+		const saved = { id: 42, attributes: [marker], _share: { id: 42 } }
+		const createShare = vi.fn().mockResolvedValue(saved)
+		const ctx = buildContext({ isPublicShare: false })
+		await SharingDetailsTab.methods.saveShare.call({
+			...ctx,
+			share,
+			addShare: SharingDetailsTab.methods.addShare,
+			createShare,
+		} as never)
+		expect(createShare).toHaveBeenCalledWith(expect.objectContaining({ shareWith, ocmContact }))
+		expect(saved.attributes).toContainEqual(marker)
+	})
+
+	it('keeps an ordinary contact UID on the legacy route', () => {
+		const share = ShareDetails.methods.mapShareRequestToShareObject({
+			shareType: 6,
+			shareWith: 'a@issuer/path@host',
+			user: 'ocm:' + 'b'.repeat(64),
+			permissions: 1,
+		})
+		expect(share.state.ocmContact).toBeUndefined()
+	})
+
+	it.each([true, false])('filters only the existing remote address and grammar (OCM %s)', (ocm) => {
+		const shareWith = 'a@issuer/path@host'
+		const attributes = ocm ? [{ scope: 'federation', key: 'ocm', value: true }] : []
+		const legacy = { uuid: 'card', value: { shareType: 6, shareWith } }
+		const marked = { uuid: 'card', value: { ...legacy.value, ocmContact: 'ocm:first' } }
+		const other = { uuid: 'card', value: { shareType: 6, shareWith: 'b@host', ocmContact: 'ocm:second' } }
+		const shares = [{ type: 6, shareWith, attributes }, { type: 0, shareWith }]
+		expect(SharingInput.methods.filterOutExistingShares.call({ shares }, [legacy, marked, other]))
+			.toEqual([ocm ? legacy : marked, other])
+	})
+
+	it.each([
+		['a@dept@host', false, 'a@dept', 'host'],
+		['a@issuer/path@host', false, 'a', 'issuer/path@host'],
+		['a@issuer/path@host', true, 'a@issuer/path', 'host'],
+		['É@https://host/realm@host:443', true, 'É@https://host/realm', 'host:443'],
+	])('shows the selected user and server for %s (OCM %s)', (shareWith, ocm, user, server) => {
+		const attributes = ocm ? [{ scope: 'federation', key: 'ocm', value: true }] : []
+		const share = { type: 6, shareWith, attributes }
+		const getShareAttribute = SharingDetailsTab.methods.getShareAttribute.bind({ share })
+		const title = SharingDetailsTab.computed.title.call({ share, config: {}, getShareAttribute })
+		expect(title).toBe('Share with ' + user + ' on remote server ' + server)
+	})
+})
 
 describe('SharingDetailsTab.saveShare — password guard', () => {
 	beforeEach(() => {

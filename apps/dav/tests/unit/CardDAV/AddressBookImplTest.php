@@ -384,6 +384,15 @@ class AddressBookImplTest extends TestCase {
 		], $array);
 	}
 
+	public function testTypedCloudMarkerIsPerValue(): void {
+		$card = new VCard();
+		$card->add('CLOUD', 'one@host', ['X-OCM' => '1']);
+		$card->add('CLOUD', 'two@host');
+		$typed = $this->invokePrivate($this->addressBookImpl, 'vCard2Array', ['uri', $card, true]);
+		self::assertSame('1', $typed['CLOUD'][0]['X-OCM']);
+		self::assertArrayNotHasKey('X-OCM', $typed['CLOUD'][1]);
+	}
+
 	public function testVCard2ArrayWithTypes(): void {
 		$vCard = new VCard();
 

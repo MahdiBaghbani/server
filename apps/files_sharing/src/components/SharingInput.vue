@@ -404,17 +404,19 @@ export default {
 						if (emails.indexOf(share.value.shareWith.trim()) !== -1) {
 							return arr
 						}
-					} else { // filter out existing shares
-						// creating an object of uid => type
-						const sharesObj = this.shares.reduce((obj, elem) => {
-							obj[elem.shareWith] = elem.type
-							return obj
-						}, {})
-
-						// if shareWith is the same and the share type too, ignore it
-						const key = share.value.shareWith.trim()
-						if (key in sharesObj
-							&& sharesObj[key] === share.value.shareType) {
+					} else {
+						const { shareType, shareWith, ocmContact } = share.value
+						const address = ocmContact ? shareWith : shareWith.trim()
+						if (this.shares.some((existing) => {
+							if (existing.type !== shareType || existing.shareWith !== address) {
+								return false
+							}
+							if (shareType !== ShareType.Remote) {
+								return true
+							}
+							const marked = existing.attributes?.some?.(({ scope, key, value }) => scope === 'federation' && key === 'ocm' && value === true)
+							return Boolean(ocmContact) === Boolean(marked)
+						})) {
 							return arr
 						}
 					}
@@ -530,6 +532,7 @@ export default {
 				shareWith: result.value.shareWith,
 				shareType: result.value.shareType,
 				user: result.uuid || result.value.shareWith,
+				ocmContact: result.value.ocmContact,
 				isNoUser: result.value.shareType !== ShareType.User,
 				displayName,
 				subname,

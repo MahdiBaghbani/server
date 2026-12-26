@@ -275,10 +275,11 @@ class AddressBookImpl implements ICreateContactFromString, IAddressBookEnabled, 
 
 				$type = $this->getTypeFromProperty($property);
 				if ($withTypes) {
-					$result[$property->name][] = [
-						'type' => $type,
-						'value' => $property->getValue()
-					];
+					$entry = ['type' => $type, 'value' => $property->getValue()];
+					if ($property->name === 'CLOUD' && (string)$property['X-OCM'] === '1') {
+						$entry['X-OCM'] = '1';
+					}
+					$result[$property->name][] = $entry;
 				} else {
 					$result[$property->name][] = $property->getValue();
 				}

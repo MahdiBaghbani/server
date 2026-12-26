@@ -22,6 +22,43 @@ class CloudId implements ICloudId {
 	) {
 	}
 
+	public static function fromOcm(string $address): self {
+		$separator = strrpos($address, '@');
+		if ($separator === false || $separator === 0 || !mb_check_encoding($address, 'UTF-8')
+			|| preg_match('/[\x00-\x1f\x7f]/', $address)) {
+			throw new \InvalidArgumentException('Invalid OCM address');
+		}
+
+		$server = substr($address, $separator + 1);
+		if (!self::isValidOcmServer($server)) {
+			throw new \InvalidArgumentException('Invalid OCM server');
+		}
+
+		return new self($address, substr($address, 0, $separator), 'https://' . $server);
+	}
+
+	public static function hasOcmServer(string $address): bool {
+		$separator = strrpos($address, '@');
+		return $separator !== false && self::isValidOcmServer(substr($address, $separator + 1));
+	}
+
+	public static function isValidOcmServer(string $server): bool {
+		if (!preg_match('/^(\[[^\]]+\]|[^:]+)(?::([0-9]{1,5}))?$/D', $server, $parts)
+			|| (isset($parts[2]) && ((int)$parts[2] < 1 || (int)$parts[2] > 65535))) {
+			return false;
+		}
+
+		$host = $parts[1];
+		return str_starts_with($host, '[')
+			? str_ends_with($host, ']') && filter_var(substr($host, 1, -1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)
+			: filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) !== false;
+	}
+
+	/** Discovery verifies the server using a legacy cloud ID, which cannot encode an opaque user. */
+	public function getOriginAddress(): string {
+		return 'ocm@' . $this->getRemote();
+	}
+
 	/**
 	 * The full remote cloud id
 	 *

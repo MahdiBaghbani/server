@@ -228,6 +228,10 @@ class ShareesAPIController extends OCSController {
 			$offset
 		))) {
 			foreach ($page as $share) {
+				// History alone cannot revalidate the contact for a new OCM share.
+				if ($shareType === IShare::TYPE_REMOTE && $share->getAttributes()?->getAttribute('federation', 'ocm') === true) {
+					continue;
+				}
 				yield [$share->getSharedWith(), $share->getSharedWithDisplayName() ?? $share->getSharedWith()];
 			}
 

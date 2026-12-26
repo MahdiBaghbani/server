@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
+import { ShareType } from '@nextcloud/sharing'
 import { ATOMIC_PERMISSIONS } from '../lib/SharePermissionsToolBox.js'
 import Share from '../models/Share.ts'
 import Config from '../services/ConfigService.ts'
@@ -73,6 +74,10 @@ export default {
 				subtitle: shareRequestObject.subtitle,
 				permissions: shareRequestObject.permissions ?? new Config().defaultPermissions,
 				expiration: '',
+			}
+
+			if (shareRequestObject.shareType === ShareType.Remote && shareRequestObject.ocmContact) {
+				share.ocmContact = shareRequestObject.ocmContact
 			}
 
 			return new Share(share)

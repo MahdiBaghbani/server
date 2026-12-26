@@ -9,12 +9,18 @@ declare(strict_types=1);
 
 namespace Test\Collaboration\Collaborators;
 
+use NCU\Sharing\Recipient\AShareRecipientTypeSearchCollaborator;
+use NCU\Sharing\Recipient\IShareRecipientType;
+use NCU\Sharing\ShareAccessContext;
 use OC\Collaboration\Collaborators\Search;
 use OC\Collaboration\Collaborators\SearchResult;
+use OCP\Collaboration\Collaborators\ISearch;
 use OCP\Collaboration\Collaborators\ISearchPlugin;
 use OCP\Collaboration\Collaborators\ISearchResult;
 use OCP\Collaboration\Collaborators\SearchResultType;
 use OCP\IContainer;
+use OCP\IUser;
+use OCP\IUserSession;
 use OCP\Share\IShare;
 use Test\TestCase;
 
@@ -26,6 +32,31 @@ class SearchTest extends TestCase {
 		parent::setUp();
 
 		$this->search = $this->createInstanceWithMocks(Search::class);
+	}
+
+	public function testInvalidRemoteDoesNotHideOtherRecipients(): void {
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('alice');
+		$session = $this->createMock(IUserSession::class);
+		$session->method('getUser')->willReturn($user);
+		$this->overwriteService(IUserSession::class, $session);
+		$search = $this->createMock(ISearch::class);
+		$search->method('filteredSearch')->willReturn([['exact' => [], 'remotes' => [
+			['value' => ['shareType' => IShare::TYPE_REMOTE, 'shareWith' => 'invalid']],
+			['value' => ['shareType' => IShare::TYPE_REMOTE, 'shareWith' => 'a@host/path@z']],
+		]], false]);
+		$this->overwriteService(ISearch::class, $search);
+		$type = $this->createPartialMock(AShareRecipientTypeSearchCollaborator::class, [
+			...get_class_methods(IShareRecipientType::class),
+			'getCollaboratorTypes', 'getCollaboratorKeys', 'splitRemoteInstance',
+		]);
+		$type->method('getCollaboratorTypes')->willReturn([IShare::TYPE_REMOTE]);
+		$type->method('getCollaboratorKeys')->willReturn(['remotes']);
+		$type->method('splitRemoteInstance')->willReturn(true);
+		$results = $type->searchRecipients(new ShareAccessContext($user), 'a', 5, 0);
+		self::assertCount(1, $results);
+		self::assertSame('a', $results[0]->value);
+		self::assertSame('host/path@z', $results[0]->instance);
 	}
 
 	#[\PHPUnit\Framework\Attributes\DataProvider('dataSearchSharees')]

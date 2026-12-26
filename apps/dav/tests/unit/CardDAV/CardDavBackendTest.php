@@ -1142,6 +1142,7 @@ class CardDavBackendTest extends TestCase {
 		$vCards[2] = new VCard();
 		$vCards[2]->add(new Text($vCards[2], 'UID', 'uid-2'));
 		$vCards[2]->add(new Text($vCards[2], 'FN', 'find without options'));
+		$vCards[2]->add(new Text($vCards[2], 'CLOUD', 'É@host'));
 		$vCards[2]->add(new Text($vCards[2], 'CLOUD', 'peter_pan@nextcloud.com'));
 
 		$vCardIds = [];
@@ -1165,6 +1166,7 @@ class CardDavBackendTest extends TestCase {
 			[$vCardIds[0], 'CLOUD', 'John@nextcloud.com'],
 			[$vCardIds[1], 'FN', 'John M. Doe'],
 			[$vCardIds[2], 'FN', 'find without options'],
+			[$vCardIds[2], 'CLOUD', 'É@host'],
 			[$vCardIds[2], 'CLOUD', 'peter_pan@nextcloud.com'],
 		];
 
@@ -1232,6 +1234,13 @@ class CardDavBackendTest extends TestCase {
 				'options' => ['limit' => 1, 'offset' => 1],
 				'expectedUris' => ['uri1'],
 				'expectedNeedles' => ['John M. Doe'],
+			],
+			'opaque cloud identifier' => [
+				'pattern' => 'É@host',
+				'properties' => ['CLOUD'],
+				'options' => [],
+				'expectedUris' => ['uri2'],
+				'expectedNeedles' => ['É@host'],
 			],
 			'underscore is escaped by default' => [
 				'pattern' => '_',

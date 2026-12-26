@@ -106,7 +106,8 @@ abstract class AShareRecipientTypeSearchCollaborator implements IShareRecipientT
 			return [];
 		}
 
-		return array_map(function (array $result): ShareRecipient {
+		$recipients = [];
+		foreach (array_merge(...$results) as $result) {
 			if (!isset($result['value'])) {
 				throw new RuntimeException('The value is missing.');
 			}
@@ -130,11 +131,22 @@ abstract class AShareRecipientTypeSearchCollaborator implements IShareRecipientT
 
 			$value = $shareWith;
 			$instance = null;
-			if ($this->splitRemoteInstance()) {
-				$parts = explode('@', $shareWith, 2);
-				$value = $parts[0];
-				if (count($parts) > 1) {
-					$instance = $parts[1];
+			if ($this->splitRemoteInstance() && in_array($result['value']['shareType'] ?? null, [IShare::TYPE_REMOTE, IShare::TYPE_REMOTE_GROUP], true)) {
+				$user = $result['value']['user'] ?? null;
+				$server = $result['value']['server'] ?? null;
+				if (is_string($user) && is_string($server)) {
+					$value = $user;
+					$instance = $server;
+				} else {
+					try {
+						$cloudId = Server::get(\OCP\Federation\ICloudIdManager::class)->resolveCloudId($shareWith);
+					} catch (\InvalidArgumentException) {
+						continue;
+					}
+					$value = $cloudId->getUser();
+					$instance = str_starts_with($shareWith, $value . '@')
+						? substr($shareWith, strlen($value) + 1)
+						: $cloudId->getRemote();
 				}
 			}
 
@@ -146,12 +158,13 @@ abstract class AShareRecipientTypeSearchCollaborator implements IShareRecipientT
 				throw new RuntimeException('The instance is empty.');
 			}
 
-			return new ShareRecipient(
+			$recipients[] = new ShareRecipient(
 				// Must be $this and not self, so the inheriting class is used.
 				static::class,
 				$value,
 				$instance,
 			);
-		}, array_merge(...$results));
+		}
+		return $recipients;
 	}
 }

@@ -7,6 +7,7 @@
 
 namespace Test\Collaboration\Collaborators;
 
+use OC\Collaboration\Collaborators\RemoteGroupPlugin;
 use OC\Collaboration\Collaborators\RemotePlugin;
 use OC\Collaboration\Collaborators\SearchResult;
 use OC\Federation\CloudIdManager;
@@ -14,6 +15,8 @@ use OCA\Federation\TrustedServers;
 use OCP\Collaboration\Collaborators\SearchResultType;
 use OCP\Contacts\IManager;
 use OCP\EventDispatcher\IEventDispatcher;
+use OCP\Federation\ICloudFederationProvider;
+use OCP\Federation\ICloudFederationProviderManager;
 use OCP\Federation\ICloudIdManager;
 use OCP\IAppConfig;
 use OCP\ICacheFactory;
@@ -150,6 +153,105 @@ class RemotePluginTest extends TestCase {
 		$this->plugin->splitUserRemote($id);
 	}
 
+	public function testOcmMarkerBelongsToOneCloudValue(): void {
+		$this->instantiatePlugin();
+		$user = 'É@https://issuer.example/realms/x';
+		$id = $user . '@cloud.example:8443';
+		$this->contactsManager->method('search')->willReturnCallback(static function ($term, $properties, $options) use ($id) {
+			self::assertTrue($options['types']);
+			return [[
+				'addressbook-key' => 'book',
+				'UID' => 'card',
+				'FN' => 'Contact',
+				'EMAIL' => [['type' => 'HOME', 'value' => 'Mail@example.org']],
+				'CLOUD' => [
+					['value' => $id, 'X-OCM' => '1'],
+					['value' => 'a@issuer.example/realms/x@cloud.example'],
+					['value' => 'a@cloud.example:8443/path', 'X-OCM' => '1'],
+					['value' => $id, 'X-OCM' => '1'],
+					['value' => 'a@cloud.example', 'X-OCM' => '1'],
+				],
+			]];
+		});
+		$this->plugin->search('mail@example.org', 10, 0, $this->searchResult);
+		$results = $this->searchResult->asArray()['exact']['remotes'];
+		self::assertSame([$id, 'a@issuer.example/realms/x@cloud.example', 'a@cloud.example:8443/path', 'a@cloud.example', 'mail@example.org'],
+			array_column(array_column($results, 'value'), 'shareWith'));
+		self::assertSame(['card', 'card', 'card', 'card', 'mail'], array_column($results, 'uuid'));
+		self::assertSame(RemotePlugin::ocmContactId('book', 'card', $id), $results[0]['value']['ocmContact']);
+		self::assertSame($user, $results[0]['value']['user']);
+		self::assertSame('cloud.example:8443', $results[0]['value']['server']);
+		self::assertSame('issuer.example/realms/x@cloud.example', $results[1]['value']['server']);
+		self::assertSame('cloud.example:8443/path', $results[2]['value']['server']);
+		self::assertArrayNotHasKey('ocmContact', $results[2]['value']);
+		self::assertSame(RemotePlugin::ocmContactId('book', 'card', 'a@cloud.example'), $results[3]['value']['ocmContact']);
+	}
+
+	public function testExactMarkedAddressOutsideFirstContactPage(): void {
+		$this->instantiatePlugin();
+		$id = 'a@issuer/realm@cloud.example';
+		$this->contactsManager->method('search')->willReturnCallback(static function ($term, $properties, $options) use ($id) {
+			return isset($options['limit']) ? [] : [[
+				'addressbook-key' => 'book', 'UID' => 'card', 'FN' => 'Contact',
+				'CLOUD' => [['value' => $id, 'X-OCM' => '1'], ['value' => 'other@host']],
+			]];
+		});
+		$this->plugin->search($id, 1, 0, $this->searchResult);
+		$result = $this->searchResult->asArray();
+		self::assertSame([], $result['remotes']);
+		self::assertSame([RemotePlugin::ocmContactId('book', 'card', $id)],
+			array_column(array_column($result['exact']['remotes'], 'value'), 'ocmContact'));
+		self::assertCount(1, $result['exact']['remotes']);
+	}
+
+	#[\PHPUnit\Framework\Attributes\TestWith(['bad@host:65536'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['bad@host:65536/path'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['bad@host/path?query'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['bad@issuer/realm@host/path'])]
+	public function testInvalidMarkedValueDoesNotBecomeALegacySuggestion(string $id): void {
+		$this->instantiatePlugin();
+		$this->contactsManager->method('search')->willReturn([[
+			'addressbook-key' => 'book',
+			'UID' => 'card',
+			'FN' => 'Contact',
+			'CLOUD' => [['value' => $id, 'X-OCM' => '1']],
+		]]);
+		$this->plugin->search($id, 10, 0, $this->searchResult);
+		self::assertSame([], $this->searchResult->asArray()['exact']['remotes']);
+	}
+
+	public function testOpaqueUserIsNotAGroup(): void {
+		$manager = $this->createMock(ICloudFederationProviderManager::class);
+		$provider = $this->createMock(ICloudFederationProvider::class);
+		$provider->method('getSupportedShareTypes')->willReturn(['group']);
+		$manager->method('getCloudFederationProvider')->willReturn($provider);
+		$groups = new RemoteGroupPlugin($manager, $this->cloudIdManager);
+		$groups->search('É/realm@host', 5, 0, $this->searchResult);
+		$groups->search('team@host/path@z', 5, 0, $this->searchResult);
+		$results = $this->searchResult->asArray()['exact']['remote_groups'];
+		self::assertCount(1, $results);
+		self::assertSame('https://host/path@z', $results[0]['value']['server']);
+	}
+
+	public function testRevalidateFullCloudValueAfterIndexLookup(): void {
+		$prefix = str_repeat('é', 127);
+		$id = $prefix . 'A@cloud.example';
+		$entry = ['value' => $id, 'X-OCM' => '1'];
+		$this->contactsManager->method('search')->with($prefix, ['CLOUD'])->willReturn([
+			['addressbook-key' => 'book', 'UID' => 'other', 'CLOUD' => [$entry]],
+			['addressbook-key' => 'another', 'UID' => 'selected', 'CLOUD' => [$entry]],
+			['addressbook-key' => 'book', 'UID' => 'system', 'isLocalSystemBook' => true, 'CLOUD' => [$entry]],
+			['addressbook-key' => 'book', 'UID' => 'selected', 'CLOUD' => [
+				['value' => $prefix . 'B@cloud.example', 'X-OCM' => '1'],
+				['value' => $id],
+			]],
+		]);
+		$selection = RemotePlugin::ocmContactId('book', 'selected', $id);
+		self::assertFalse(RemotePlugin::isOcmContact($this->contactsManager, $selection, $id));
+		self::assertFalse(RemotePlugin::isOcmContact($this->contactsManager, RemotePlugin::ocmContactId('book', 'system', $id), $id));
+		self::assertTrue(RemotePlugin::isOcmContact($this->contactsManager, RemotePlugin::ocmContactId('book', 'other', $id), $id));
+	}
+
 	public function testTrustedServerMetadata(): void {
 		$this->config->expects($this->any())
 			->method('getAppValue')
@@ -201,9 +303,8 @@ class RemotePluginTest extends TestCase {
 
 		$this->instantiatePlugin();
 
-		$this->contactsManager->expects($this->once())
-			->method('search')
-			->with('john@gmail.com', ['CLOUD', 'FN', 'EMAIL'])
+		$this->contactsManager->method('search')
+			->with('john@gmail.com')
 			->willReturn([
 				[
 					'FN' => 'John Doe',

@@ -131,6 +131,8 @@ class AddressHandlerTest extends \Test\TestCase {
 			['user1', 'http://server1', 'user1', 'http://server1', true],
 			['user1', 'https://server1', 'user1', 'http://server1', true],
 			['user1', 'http://serVer1', 'user1', 'http://server1', true],
+			['user1', 'https://Host/Docs', 'user1', 'https://host/docs', false],
+			['user1', 'https://Host/Docs', 'user1', 'https://host/Docs/', true],
 			['user1', 'http://server1/',  'user1', 'http://server1', true],
 			['user1', 'server1', 'user1', 'http://server1', true],
 			['user1', 'http://server1', 'user1', 'http://server2', false],

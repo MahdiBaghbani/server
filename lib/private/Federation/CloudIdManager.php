@@ -59,8 +59,7 @@ class CloudIdManager implements ICloudIdManager {
 					$parts = explode(':', $line, 2);
 					if (isset($parts[1])) {
 						$key = $parts[1];
-						unset($this->cache[$key]);
-						$this->memCache->remove($key);
+						$this->displayNameCache->remove($key);
 					}
 				}
 			}
@@ -69,11 +68,12 @@ class CloudIdManager implements ICloudIdManager {
 
 	/**
 	 * @param string $cloudId
+	 * @param bool $ocm Use OCM recipient syntax after registered resolvers (since 36.0.0)
 	 * @return ICloudId
 	 * @throws \InvalidArgumentException
 	 */
 	#[\Override]
-	public function resolveCloudId(string $cloudId): ICloudId {
+	public function resolveCloudId(string $cloudId, bool $ocm = false): ICloudId {
 		// TODO magic here to get the url and user instead of just splitting on @
 
 		foreach ($this->cloudIdResolvers as $resolver) {
@@ -82,12 +82,16 @@ class CloudIdManager implements ICloudIdManager {
 			}
 		}
 
-		if (!$this->isValidCloudId($cloudId)) {
+		return $ocm ? CloudId::fromOcm($cloudId) : self::resolveLegacyCloudId($cloudId);
+	}
+
+	public static function resolveLegacyCloudId(string $cloudId): ICloudId {
+		if (!str_contains($cloudId, '@')) {
 			throw new \InvalidArgumentException('Invalid cloud id');
 		}
 
 		// Find the first character that is not allowed in user names
-		$id = $this->stripShareLinkFragments($cloudId);
+		$id = self::stripShareLinkFragments($cloudId);
 		$posSlash = strpos($id, '/');
 		$posColon = strpos($id, ':');
 
@@ -110,17 +114,17 @@ class CloudIdManager implements ICloudIdManager {
 			// We accept slightly more chars when working with federationId than with a local userId.
 			// We remove those eventual chars from the UserId before using
 			// the IUserManager API to confirm its format.
-			$this->validateUser($user, $remote);
+			self::validateUser($user, $remote);
 
 			if (!empty($user) && !empty($remote)) {
-				$remote = $this->ensureDefaultProtocol($remote);
+				$remote = self::ensureDefaultProtocol($remote);
 				return new CloudId($id, $user, $remote, null);
 			}
 		}
 		throw new \InvalidArgumentException('Invalid cloud id');
 	}
 
-	protected function validateUser(string $user, string $remote): void {
+	protected static function validateUser(string $user, string $remote): void {
 		// Check the ID for bad characters
 		// Allowed are: "a-z", "A-Z", "0-9", spaces and "_.@-'" (Nextcloud)
 		// Additional: "=" (oCIS)
@@ -198,29 +202,20 @@ class CloudIdManager implements ICloudIdManager {
 			$remote = rtrim($this->urlGenerator->getAbsoluteURL('/'), '/');
 		}
 
-		// note that for remote id's we don't strip the protocol for the remote we use to construct the CloudId
-		// this way if a user has an explicit non-https cloud id this will be preserved
-		// we do still use the version without protocol for looking up the display name
-		$remote = $this->stripShareLinkFragments($remote);
-		$host = $this->removeProtocolFromUrl($remote);
-		$remote = $this->ensureDefaultProtocol($remote);
+		$remote = self::ensureDefaultProtocol(self::stripShareLinkFragments($remote));
+		$id = $user . '@' . $this->removeProtocolFromUrl($remote, true);
+		if (!$isLocal) {
+			return new CloudId($id, $user, $remote);
+		}
 
-		$key = $user . '@' . ($isLocal ? 'local' : $host);
+		$key = $user . '@local';
 		$cached = $this->cache[$key] ?? $this->memCache->get($key);
 		if ($cached) {
 			$this->cache[$key] = $cached; // put items from memcache into local cache
 			return new CloudId($cached['id'], $cached['user'], $cached['remote'], $cached['displayName']);
 		}
 
-		if ($isLocal) {
-			$localUser = $this->userManager->get($user);
-			$displayName = $localUser ? $localUser->getDisplayName() : '';
-		} else {
-			$displayName = null;
-		}
-
-		// For the visible cloudID we only strip away https
-		$id = $user . '@' . $this->removeProtocolFromUrl($remote, true);
+		$displayName = $this->userManager->get($user)?->getDisplayName() ?? '';
 
 		$data = [
 			'id' => $id,
@@ -249,7 +244,7 @@ class CloudIdManager implements ICloudIdManager {
 		return $url;
 	}
 
-	protected function ensureDefaultProtocol(string $remote): string {
+	protected static function ensureDefaultProtocol(string $remote): string {
 		if (!str_contains($remote, '://')) {
 			$remote = 'https://' . $remote;
 		}
@@ -269,7 +264,7 @@ class CloudIdManager implements ICloudIdManager {
 	 * @param string $remote
 	 * @return string
 	 */
-	protected function stripShareLinkFragments(string $remote): string {
+	protected static function stripShareLinkFragments(string $remote): string {
 		$remote = str_replace('\\', '/', $remote);
 		if ($fileNamePosition = strpos($remote, '/index.php')) {
 			$remote = substr($remote, 0, $fileNamePosition);

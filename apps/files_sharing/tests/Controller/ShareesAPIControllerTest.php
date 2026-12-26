@@ -67,6 +67,37 @@ class ShareesAPIControllerTest extends TestCase {
 		);
 	}
 
+	public function testPickerCarriesOcmSelection(): void {
+		$remote = [
+			'uuid' => 'card',
+			'value' => [
+				'shareType' => IShare::TYPE_REMOTE,
+				'shareWith' => 'a@issuer/realm@cloud.example',
+				'ocmContact' => 'ocm:selection',
+			],
+		];
+		$this->collaboratorSearch->method('filteredSearch')->willReturn([[
+			'remotes' => [$remote],
+			'exact' => ['remotes' => [$remote]],
+		], false]);
+		$this->federatedShareProvider->method('isOutgoingServer2serverShareEnabled')->willReturn(true);
+		$data = $this->sharees->search('a', 'file')->getData();
+		self::assertSame($remote, $data['remotes'][0]);
+		self::assertSame($remote, $data['exact']['remotes'][0]);
+	}
+
+	public function testRecommendationsCannotDowngradeOcmAddresses(): void {
+		$marked = $this->createMock(IShare::class);
+		$marked->method('getSharedWith')->willReturn('a@issuer/path@host');
+		$marked->method('getAttributes')->willReturn((new \OC\Share20\ShareAttributes())->setAttribute('federation', 'ocm', true));
+		$legacy = $this->createMock(IShare::class);
+		$legacy->method('getSharedWith')->willReturn('b@host');
+		$this->shareManager->method('getSharesBy')->willReturn([$marked, $legacy], []);
+		$this->federatedShareProvider->method('isOutgoingServer2serverShareEnabled')->willReturn(true);
+		$results = $this->sharees->findRecommended('file', IShare::TYPE_REMOTE)->getData();
+		self::assertSame(['b@host'], array_column(array_column($results['exact']['remotes'], 'value'), 'shareWith'));
+	}
+
 	public static function dataSearch(): array {
 		$noRemote = [IShare::TYPE_USER, IShare::TYPE_GROUP, IShare::TYPE_EMAIL];
 		$allTypes = [IShare::TYPE_USER, IShare::TYPE_GROUP, IShare::TYPE_REMOTE, IShare::TYPE_REMOTE_GROUP, IShare::TYPE_EMAIL];

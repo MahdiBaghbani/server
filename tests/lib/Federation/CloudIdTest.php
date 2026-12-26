@@ -26,6 +26,29 @@ class CloudIdTest extends TestCase {
 		$this->overwriteService(ICloudIdManager::class, $this->cloudIdManager);
 	}
 
+	#[\PHPUnit\Framework\Attributes\TestWith(['A@dept.example', 'cloud.example'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['A@https://cloud.example/realms/x', 'cloud.example:8443'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['É/測:0@index.php/x', '[2001:db8::1]:443'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['0', 'cloud.example'])]
+	public function testOcmAddress(string $user, string $server): void {
+		$id = $user . '@' . $server;
+		$target = CloudId::fromOcm($id);
+		self::assertSame($id, $target->getId());
+		self::assertSame($user, $target->getUser());
+		self::assertSame('https://' . $server, $target->getRemote());
+	}
+
+	#[\PHPUnit\Framework\Attributes\TestWith(['@cloud.example'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['a@'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['a@https://cloud.example'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['a@cloud.example/path'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['a@cloud.example:65536'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['a@cloud.example?query'])]
+	public function testInvalidOcmAddress(string $id): void {
+		$this->expectException(\InvalidArgumentException::class);
+		CloudId::fromOcm($id);
+	}
+
 	public static function dataGetDisplayCloudId(): array {
 		return [
 			['test@example.com', 'test', 'example.com', 'test@example.com'],

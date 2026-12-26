@@ -8,6 +8,7 @@
 
 namespace OCA\FederatedFileSharing;
 
+use OC\Federation\CloudId;
 use OCP\Federation\ICloudIdManager;
 use OCP\HintException;
 use OCP\IL10N;
@@ -39,9 +40,9 @@ class AddressHandler {
 	 * @return array<string> [user, remoteURL]
 	 * @throws HintException
 	 */
-	public function splitUserRemote(string $address): array {
+	public function splitUserRemote(string $address, bool $ocm = false): array {
 		try {
-			$cloudId = $this->cloudIdManager->resolveCloudId($address);
+			$cloudId = $ocm ? CloudId::fromOcm($address) : $this->cloudIdManager->resolveCloudId($address);
 			return [$cloudId->getUser(), $cloudId->getRemote()];
 		} catch (\InvalidArgumentException $e) {
 			$hint = $this->l->t('Invalid Federated Cloud ID');
@@ -64,16 +65,26 @@ class AddressHandler {
 	 * @return bool true if both users and servers are the same
 	 */
 	public function compareAddresses(string $user1, string $server1, string $user2, string $server2): bool {
-		$normalizedServer1 = strtolower($this->removeProtocolFromUrl($server1));
-		$normalizedServer2 = strtolower($this->removeProtocolFromUrl($server2));
-
-		if (rtrim($normalizedServer1, '/') !== rtrim($normalizedServer2, '/')) {
+		if (!self::sameServer($this->removeProtocolFromUrl($server1), $this->removeProtocolFromUrl($server2))) {
 			return false;
 		}
 
 		$user1 = $this->userManager->getUserNameFromLoginName($user1);
 		$user2 = $this->userManager->getUserNameFromLoginName($user2);
 		return $user1 === $user2;
+	}
+
+	public static function sameServer(string $first, string $second): bool {
+		$normalize = static function (string $url): array {
+			$parts = parse_url(str_contains($url, '://') ? $url : '//' . $url);
+			if (!isset($parts['host'])) {
+				return [$url];
+			}
+			$parts['host'] = strtolower($parts['host']);
+			$parts['path'] = rtrim($parts['path'] ?? '', '/');
+			return $parts;
+		};
+		return $normalize($first) === $normalize($second);
 	}
 
 	/**

@@ -171,11 +171,14 @@ namespace OCA\Files_Sharing;
  * }
  *
  * @psalm-type Files_SharingShareeRemote = Files_SharingSharee&array{
+ *     shareWithDisplayNameUnique?: string,
  *     uuid: string,
  *     name: string,
  *     type: string,
  *     value: Files_SharingShareeValue&array{
  *         server: string,
+ *         user?: string,
+ *         ocmContact?: string,
  *     }
  * }
  *

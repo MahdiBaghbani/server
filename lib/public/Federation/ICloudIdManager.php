@@ -20,12 +20,13 @@ use OCP\AppFramework\Attribute\Consumable;
 interface ICloudIdManager {
 	/**
 	 * @param string $cloudId
+	 * @param bool $ocm Use OCM recipient syntax after registered resolvers (since 36.0.0)
 	 * @return ICloudId
 	 * @throws \InvalidArgumentException
 	 *
 	 * @since 12.0.0
 	 */
-	public function resolveCloudId(string $cloudId): ICloudId;
+	public function resolveCloudId(string $cloudId, bool $ocm = false): ICloudId;
 
 	/**
 	 * Get the cloud id for a remote user

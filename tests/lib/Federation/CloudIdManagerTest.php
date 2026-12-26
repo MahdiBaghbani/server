@@ -53,6 +53,40 @@ class CloudIdManagerTest extends TestCase {
 		$this->overwriteService(ICloudIdManager::class, $this->cloudIdManager);
 	}
 
+	#[\PHPUnit\Framework\Attributes\TestWith([true])]
+	#[\PHPUnit\Framework\Attributes\TestWith([false])]
+	public function testCacheSeparatesIdenticalSpellings(bool $reverse): void {
+		$pairs = [
+			['A', 'https://issuer.example/realm@cloud.example'],
+			['A@issuer.example/realm', 'https://cloud.example'],
+		];
+		foreach ($reverse ? array_reverse($pairs) : $pairs as [$user, $remote]) {
+			$target = $this->cloudIdManager->getCloudId($user, $remote);
+			self::assertSame($user, $target->getUser());
+			self::assertSame($remote, $target->getRemote());
+		}
+	}
+
+	public function testIncomingOcmRespectsRegisteredResolvers(): void {
+		$id = 'a@issuer/realm@cloud.example';
+		$target = new \OC\Federation\CloudId($id, 'custom', 'https://other.example');
+		$resolver = $this->createMock(\OCP\Federation\ICloudIdResolver::class);
+		$resolver->method('isValidCloudId')->with($id)->willReturn(true);
+		$resolver->method('resolveCloudId')->with($id)->willReturn($target);
+		$this->cloudIdManager->registerCloudIdResolver($resolver);
+		self::assertSame($target, $this->cloudIdManager->resolveCloudId($id, true));
+		$this->cloudIdManager->unregisterCloudIdResolver($resolver);
+		self::assertSame('a@issuer/realm', $this->cloudIdManager->resolveCloudId($id, true)->getUser());
+		self::assertSame('a', $this->cloudIdManager->resolveCloudId($id)->getUser());
+	}
+
+	public function testLegacyLimitCountsBytes(): void {
+		$id = str_repeat('a', 250) . '@host';
+		self::assertSame($id, $this->cloudIdManager->resolveCloudId($id)->getId());
+		$this->expectException(\InvalidArgumentException::class);
+		$this->cloudIdManager->resolveCloudId('a' . $id);
+	}
+
 	public static function dataGetDisplayNameFromContact(): array {
 		return [
 			['test1@example.tld', 'test', 'test'],
