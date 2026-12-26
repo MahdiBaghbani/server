@@ -14,6 +14,7 @@ use Icewind\Streams\IteratorDirectory;
 use OC\Files\Filesystem;
 use OC\MemCache\ArrayCache;
 use OC\OCM\OCMSignatoryManager;
+use OC\OCM\Rfc9421SignatoryManager;
 use OCP\AppFramework\Http;
 use OCP\Constants;
 use OCP\Diagnostics\IEventLogger;
@@ -345,9 +346,14 @@ class DAV extends Common {
 				'nextcloud' => ['allow_local_address' => $this->allowLocalAddress],
 			];
 
+			// sign like the first exchange, unless signing is disabled: the key for it isn't published then
+			$signatoryManager = $this->appConfig->getValueBool('core', OCMSignatoryManager::APPCONFIG_SIGN_DISABLED, lazy: true)
+				? $this->signatoryManager
+				: new Rfc9421SignatoryManager($this->signatoryManager);
+
 			try {
 				$options = $this->signatureManager->signOutgoingRequestIClientPayload(
-					$this->signatoryManager,
+					$signatoryManager,
 					$options,
 					'post',
 					$tokenEndpoint
