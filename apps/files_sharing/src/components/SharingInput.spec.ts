@@ -94,6 +94,22 @@ describe('SharingInput', () => {
 		expect(emitted('open-sharing-details')).toMatchObject([[{ share: { shareWith: 'bob2@remote.example', type: ShareType.Remote } }]])
 	})
 
+	it('distinguishes remote users with the same name and address on different servers', async () => {
+		const address = 'A@issuer.example/realm@cloud.example'
+		const { texts } = await renderDropdown(true, {
+			remotes: [
+				[address, 'issuer.example/realm@cloud.example'],
+				[address, 'cloud.example'],
+				['B@cloud.example', 'cloud.example'],
+			].map(([shareWith, server]) => ({ name: 'Bob', value: { shareType: ShareType.Remote, shareWith, server } })),
+		}, 'B@cloud.example', 'bob')
+		expect(texts).toEqual([
+			expect.stringContaining(`on issuer.example/realm@cloud.example (${address})`),
+			expect.stringContaining(`on cloud.example (${address})`),
+			expect.stringMatching(/Bob(?!.*on cloud\.example).*B@cloud\.example/),
+		])
+	})
+
 	it('distinguishes a contact with several emails from a remote user with the same name', async () => {
 		const { emitted, options, texts } = await renderDropdown(false, {
 			users: [{
