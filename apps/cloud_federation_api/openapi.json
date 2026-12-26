@@ -181,6 +181,18 @@
                                     "resourceType": {
                                         "type": "string",
                                         "description": "'file', 'calendar',..."
+                                    },
+                                    "sender": {
+                                        "type": "string",
+                                        "nullable": true,
+                                        "default": null,
+                                        "description": "OCM sender identifier"
+                                    },
+                                    "senderDisplayName": {
+                                        "type": "string",
+                                        "nullable": true,
+                                        "default": null,
+                                        "description": "Display name of the sender"
                                     }
                                 }
                             }

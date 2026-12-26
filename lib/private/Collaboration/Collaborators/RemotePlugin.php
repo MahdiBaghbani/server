@@ -53,7 +53,7 @@ class RemotePlugin implements ISearchPlugin {
 		]);
 		if ($offset === 0 && str_contains($search, '@')) {
 			// A marked address outside this page must still take precedence over a synthetic result.
-			foreach (self::matchingOcmContacts($this->contactsManager, $search) as $contact) {
+			foreach (self::matchingOcmContacts($this->contactsManager, $search, forSearch: true) as $contact) {
 				$addressBookContacts[] = $contact;
 			}
 		}
@@ -118,9 +118,7 @@ class RemotePlugin implements ISearchPlugin {
 					];
 				}
 
-				$idMatch = $ocm
-					? str_starts_with($search, $remoteUser . '@') && strtolower($cloudId) === $lowerSearch
-					: strtolower($cloudId) === $lowerSearch;
+				$idMatch = $ocm ? self::matchesOcmAddress($cloudId, $search) : strtolower($cloudId) === $lowerSearch;
 				if ($idMatch) {
 					$searchResult->markExactIdMatch($resultType);
 				}
@@ -207,11 +205,18 @@ class RemotePlugin implements ISearchPlugin {
 		return false;
 	}
 
-	private static function matchingOcmContacts(IManager $contactsManager, string $address): \Generator {
+	private static function matchesOcmAddress(string $address, string $search): bool {
+		$separator = strrpos($address, '@');
+		return $separator !== false
+			&& str_starts_with($search, substr($address, 0, $separator + 1))
+			&& strcasecmp(substr($address, $separator + 1), substr($search, $separator + 1)) === 0;
+	}
+
+	private static function matchingOcmContacts(IManager $contactsManager, string $address, bool $forSearch = false): \Generator {
+		$matchProvider = $forSearch && CloudId::hasOcmServer($address);
 		$contacts = $contactsManager->search(mb_strcut($address, 0, 254), ['CLOUD'], [
 			'types' => true,
-			'strict_search' => true,
-			'escape_like_param' => false,
+			'strict_search' => !$matchProvider,
 			'enumeration' => false,
 			'fullmatch' => false,
 		]);
@@ -220,7 +225,10 @@ class RemotePlugin implements ISearchPlugin {
 				continue;
 			}
 			foreach ((array)($contact['CLOUD'] ?? []) as $entry) {
-				if (self::isOcmValue($entry) && ($entry['value'] ?? null) === $address) {
+				if (!self::isOcmValue($entry) || !is_string($entry['value'] ?? null)) {
+					continue;
+				}
+				if ($matchProvider ? self::matchesOcmAddress($entry['value'], $address) : $entry['value'] === $address) {
 					$contact['CLOUD'] = [$entry];
 					yield $contact;
 					break;

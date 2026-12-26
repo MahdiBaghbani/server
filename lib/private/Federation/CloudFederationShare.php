@@ -16,6 +16,7 @@ use OCP\Share\IShare;
 class CloudFederationShare implements ICloudFederationShare {
 	private ?ICloudId $recipient = null;
 	private ?CloudId $ocmOwner = null;
+	private bool $ocmSender = false;
 	private $share = [
 		'shareWith' => '',
 		'shareType' => '',
@@ -196,13 +197,19 @@ class CloudFederationShare implements ICloudFederationShare {
 	 * set UID of the user who sends the share
 	 *
 	 * @param string $sharedBy
+	 * @param bool $ocm Whether the address came from the OCM sender field
 	 *
 	 * @since 14.0.0
 	 */
 	#[\Override]
-	public function setSharedBy($sharedBy) {
+	public function setSharedBy($sharedBy, bool $ocm = false) {
+		$this->ocmSender = $ocm;
 		$this->share['sharedBy'] = $sharedBy;
 		$this->share['sender'] = $sharedBy;
+	}
+
+	public function hasOcmSender(): bool {
+		return $this->ocmSender;
 	}
 
 	/**

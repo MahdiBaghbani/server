@@ -29,6 +29,7 @@ use OCP\Federation\Exceptions\ProviderCouldNotAddShareException;
 use OCP\Federation\ICloudFederationFactory;
 use OCP\Federation\ICloudFederationProviderManager;
 use OCP\Federation\ICloudFederationShare;
+use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
 use OCP\Files\File;
 use OCP\Files\Folder;
@@ -401,8 +402,26 @@ class CloudFederationProviderFilesTest extends TestCase {
 		$this->userManager->method('get')->with('alice')->willReturn($this->createMock(IUser::class));
 		$this->shareProviderFactory->method('getProviderForType')->willReturn($this->federatedShareProvider);
 		$this->federatedShareProvider->method('getShareByToken')->with('secret')->willReturn($share);
-		$identity = $this->provider->getFederationIdFromSharedSecret('secret', []);
-		self::assertSame($expected, Server::get(ICloudIdManager::class)->resolveCloudId($identity)->getRemote());
+		self::assertSame($address, $this->provider->getFederationIdFromSharedSecret('secret', []));
+		$identity = $this->provider->getNotificationIdentity('secret');
+		$resolved = is_string($identity) ? Server::get(ICloudIdManager::class)->resolveCloudId($identity) : $identity;
+		self::assertSame($expected, $resolved->getRemote());
+	}
+
+	public function testExternalNotificationUsesStoredRemoteOwner(): void {
+		$share = new ExternalShare();
+		$share->setUser('local');
+		$share->setOwner('a@issuer/realm');
+		$share->setRemote('https://host/cloud/');
+		$this->shareProviderFactory->method('getProviderForType')->willReturn($this->federatedShareProvider);
+		$this->federatedShareProvider->method('getShareByToken')->willThrowException(new ShareNotFound());
+		$this->externalShareManager->method('getShareByToken')->willReturn($share);
+		$this->cloudIdManager->method('getCloudId')->willReturnCallback(Server::get(ICloudIdManager::class)->getCloudId(...));
+
+		self::assertSame('a@issuer/realm@host/cloud', $this->provider->getFederationIdFromSharedSecret('secret', []));
+		$identity = $this->provider->getNotificationIdentity('secret');
+		self::assertInstanceOf(ICloudId::class, $identity);
+		self::assertSame('https://host/cloud', $identity->getRemote());
 	}
 
 	public function testReshareNotificationUsesRemoteOwnerGrammar(): void {
@@ -412,8 +431,10 @@ class CloudFederationProviderFilesTest extends TestCase {
 		$this->userManager->method('get')->willReturn(null);
 		$this->shareProviderFactory->method('getProviderForType')->willReturn($this->federatedShareProvider);
 		$this->federatedShareProvider->method('getShareByToken')->willReturn($share);
-		$identity = $this->provider->getFederationIdFromSharedSecret('secret', []);
-		self::assertSame('https://host', Server::get(ICloudIdManager::class)->resolveCloudId($identity)->getRemote());
+		self::assertSame('a@issuer/realm@host', $this->provider->getFederationIdFromSharedSecret('secret', []));
+		$identity = $this->provider->getNotificationIdentity('secret');
+		self::assertInstanceOf(ICloudId::class, $identity);
+		self::assertSame('https://host', $identity->getRemote());
 	}
 
 	public function testReshareKeepsOcmGrammarOnlyForTheInitiator(): void {
@@ -467,9 +488,7 @@ class CloudFederationProviderFilesTest extends TestCase {
 	 */
 	private function expectReceivedActivityLink(string $expectedLink, int $recipients): void {
 		$this->enableS2S();
-		$this->addressHandler->method('splitUserRemote')
-			->with('owner@example.com')
-			->willReturn(['owner', 'https://example.com/']);
+		$this->addressHandler->method('splitUserRemote')->willReturnCallback(Server::get(AddressHandler::class)->splitUserRemote(...));
 		$this->discoveryService->method('discover')
 			->willThrowException(new \Exception('network error'));
 		$this->filenameValidator->method('isFilenameValid')->willReturn(true);
@@ -505,28 +524,44 @@ class CloudFederationProviderFilesTest extends TestCase {
 		$this->provider->shareReceived($this->buildShare());
 	}
 
-	#[\PHPUnit\Framework\Attributes\TestWith(['bob@other.example', 'https://other.example'])]
-	#[\PHPUnit\Framework\Attributes\TestWith(['bob@https://other.example/cloud', 'https://other.example/cloud'])]
-	public function testOcmOwnerAndDistinctSender(string $sender, string $senderServer): void {
+	#[\PHPUnit\Framework\Attributes\TestWith(['bob@other.example', 'bob', 'https://other.example'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['bob@https://other.example/cloud', 'bob', 'https://other.example/cloud'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['b@issuer/realm@hub.example', 'b@issuer/realm', 'https://hub.example', false])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['b@issuer/realm@hub.example', 'b', 'https://issuer/realm@hub.example', false, false])]
+	public function testOwnerAndDistinctSender(string $sender, string $senderUser, string $senderServer, bool $ocmOwner = true, bool $ocmSender = true): void {
 		$this->expectReceivedActivityLink('files.view.indexView/pendingshares', 1);
 		$user = $this->createMock(IUser::class);
 		$this->userManager->method('getUserNameFromLoginName')->willReturn('localuser');
 		$this->userManager->method('get')->willReturn($user);
+		$ownerUser = $ocmOwner ? 'a@issuer/realm' : 'alice';
+		$ownerServer = $ocmOwner ? 'https://host:8443' : 'https://source.example/cloud';
 		$this->externalShareManager->expects($this->once())->method('addShare')
-			->with(self::callback(static fn (ExternalShare $share) => $share->getOwner() === 'a@issuer/realm'
-				&& $share->getRemote() === 'https://host:8443/'), $user);
+			->with(self::callback(static fn (ExternalShare $share) => $share->getOwner() === $ownerUser
+				&& $share->getRemote() === $ownerServer . '/'), $user);
 		$notification = Server::get(INotificationManager::class)->createNotification();
 		$this->notificationManager->method('createNotification')->willReturn($notification);
 		$this->urlGenerator->method('getAbsoluteURL')->willReturn('https://local.example/action');
 		$share = new CloudFederationShare('localuser', 'file', '', '42',
-			CloudId::fromOcm('a@issuer/realm@host:8443'), 'Owner', $sender, 'Bob', 'user', 'file', 'secret');
+			$ocmOwner ? CloudId::fromOcm('a@issuer/realm@host:8443') : 'alice@source.example/cloud', 'Owner', $sender, 'Bob', 'user', 'file', 'secret');
+		$share->setSharedBy($sender, $ocmSender);
 		$this->provider->shareReceived($share);
 		Server::get(Notifier::class)->prepare($notification, 'en');
 		$params = $notification->getRichSubjectParameters();
-		self::assertSame('bob', $params['user']['id']);
+		self::assertSame($senderUser, $params['user']['id']);
 		self::assertSame($senderServer, $params['user']['server']);
-		self::assertSame('a@issuer/realm', $params['behalf']['id']);
-		self::assertSame('https://host:8443', $params['behalf']['server']);
+		self::assertSame($ownerUser, $params['behalf']['id']);
+		self::assertSame($ownerServer, $params['behalf']['server']);
+	}
+
+	#[\PHPUnit\Framework\Attributes\TestWith([true, 'b@issuer/realm'])]
+	#[\PHPUnit\Framework\Attributes\TestWith([false, 'b'])]
+	public function testStoredNotificationWithoutSenderFlag(bool $ocmOwner, string $expectedSender): void {
+		$notification = Server::get(INotificationManager::class)->createNotification()
+			->setApp('files_sharing')->setObject('remote_share', '42')
+			->setSubject('remote_share', ['alice@source.example', 'b@issuer/realm@hub.example', 'file', 'Alice', $ocmOwner]);
+
+		Server::get(Notifier::class)->prepare($notification, 'en');
+		self::assertSame($expectedSender, $notification->getRichSubjectParameters()['user']['id']);
 	}
 
 	public function testShareReceivedActivityLinksToPendingSharesForGroupMembers(): void {

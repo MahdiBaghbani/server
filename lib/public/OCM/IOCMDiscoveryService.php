@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace OCP\OCM;
 
 use OCP\AppFramework\Attribute\Consumable;
+use OCP\Federation\ICloudId;
 use OCP\Http\Client\IClient;
 use OCP\Http\Client\IResponse;
 use OCP\OCM\Events\LocalOCMDiscoveryEvent;
@@ -59,14 +60,14 @@ interface IOCMDiscoveryService {
 	 * - if request is signed, but wrongly signed
 	 * - if request is not signed but instance is configured to only accept signed ocm request
 	 *
-	 * @param string|null $ocmAddress for RFC 9421, the sender's OCM address
-	 *                                (the keyid is opaque)
+	 * @param string|ICloudId|null $ocmAddress for RFC 9421, the sender's OCM address
+	 *                                         or resolved identity (since 36.0.0)
 	 *
 	 * @return IIncomingSignedRequest|null null if remote does not (and never did) support signed request
 	 * @throws IncomingRequestException
 	 * @since 33.0.0
 	 */
-	public function getIncomingSignedRequest(?string $ocmAddress = null): ?IIncomingSignedRequest;
+	public function getIncomingSignedRequest(string|ICloudId|null $ocmAddress = null): ?IIncomingSignedRequest;
 
 	/**
 	 * Returns incoming request signed by $senderDomain.
@@ -90,12 +91,13 @@ interface IOCMDiscoveryService {
 	 *                                  typically taken from {@see IIncomingSignedRequest::getOrigin()} or
 	 *                                  from {@see \OCP\OCM\Events\OCMEndpointRequestEvent::getRemote()}.
 	 *                                  NULL if the request was not signed.
-	 * @param string $ocmAddress in `user@host` or `user@https://host` form
+	 * @param string|ICloudId $ocmAddress in `user@host` or `user@https://host` form,
+	 *                                   or a resolved identity (since 36.0.0)
 	 *
 	 * @throws IncomingRequestException on mismatch or malformed address
 	 * @since 35.0.0
 	 */
-	public function confirmRequestOrigin(?string $signedOrigin, string $ocmAddress): void;
+	public function confirmRequestOrigin(?string $signedOrigin, string|ICloudId $ocmAddress): void;
 
 	/**
 	 * Request a remote OCM endpoint.

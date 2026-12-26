@@ -81,10 +81,11 @@ class Notifier implements INotifier {
 				$notification->setIcon($this->url->getAbsoluteURL($this->url->imagePath('core', 'actions/share.svg')));
 
 				$params = $notification->getSubjectParameters();
-				$ocm = $params[4] ?? false;
-				$remoteOwner = $this->createRemoteUser($params[0], $params[3] ?? '', $ocm);
+				$ocmOwner = $params[4] ?? false;
+				$remoteOwner = $this->createRemoteUser($params[0], $params[3] ?? '', $ocmOwner);
 				if ($params[0] !== $params[1] && $params[1] !== null) {
-					$remoteInitiator = $this->createRemoteUser($params[1], '', $ocm && CloudId::hasOcmServer($params[1]));
+					$ocmSender = $params[5] ?? $ocmOwner;
+					$remoteInitiator = $this->createRemoteUser($params[1], '', $ocmSender && CloudId::hasOcmServer($params[1]));
 
 					$notification->setRichSubject(
 						$l->t('You received {share} as a remote share from {user} (on behalf of {behalf})'),

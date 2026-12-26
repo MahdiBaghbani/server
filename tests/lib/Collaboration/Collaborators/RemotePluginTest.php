@@ -187,18 +187,28 @@ class RemotePluginTest extends TestCase {
 		self::assertSame(RemotePlugin::ocmContactId('book', 'card', 'a@cloud.example'), $results[3]['value']['ocmContact']);
 	}
 
-	public function testExactMarkedAddressOutsideFirstContactPage(): void {
+	#[\PHPUnit\Framework\Attributes\TestWith(['a@issuer/realm@cloud.example'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['a@issuer/realm@CLOUD.example'])]
+	public function testExactMarkedAddressOutsideFirstContactPage(string $search): void {
 		$this->instantiatePlugin();
 		$id = 'a@issuer/realm@cloud.example';
 		$this->contactsManager->method('search')->willReturnCallback(static function ($term, $properties, $options) use ($id) {
-			return isset($options['limit']) ? [] : [[
+			if (isset($options['limit']) || (($options['strict_search'] ?? false) && $term !== $id)) {
+				return [];
+			}
+			return [[
 				'addressbook-key' => 'book', 'UID' => 'card', 'FN' => 'Contact',
-				'CLOUD' => [['value' => $id, 'X-OCM' => '1'], ['value' => 'other@host']],
+				'CLOUD' => [
+					['value' => 'a@Issuer/realm@cloud.example', 'X-OCM' => '1'],
+					['value' => $id, 'X-OCM' => '1'],
+					['value' => 'other@host'],
+				],
 			]];
 		});
-		$this->plugin->search($id, 1, 0, $this->searchResult);
+		$this->plugin->search($search, 1, 0, $this->searchResult);
 		$result = $this->searchResult->asArray();
 		self::assertSame([], $result['remotes']);
+		self::assertSame($id, $result['exact']['remotes'][0]['value']['shareWith']);
 		self::assertSame([RemotePlugin::ocmContactId('book', 'card', $id)],
 			array_column(array_column($result['exact']['remotes'], 'value'), 'ocmContact'));
 		self::assertCount(1, $result['exact']['remotes']);
@@ -243,6 +253,7 @@ class RemotePluginTest extends TestCase {
 			['addressbook-key' => 'book', 'UID' => 'system', 'isLocalSystemBook' => true, 'CLOUD' => [$entry]],
 			['addressbook-key' => 'book', 'UID' => 'selected', 'CLOUD' => [
 				['value' => $prefix . 'B@cloud.example', 'X-OCM' => '1'],
+				['value' => $prefix . 'A@CLOUD.example', 'X-OCM' => '1'],
 				['value' => $id],
 			]],
 		]);
