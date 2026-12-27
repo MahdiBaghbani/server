@@ -169,10 +169,9 @@ class FederatedShareProvider implements IShareProvider, IShareProviderSupportsAl
 		}
 		$requiresOcm = $shareType === IShare::TYPE_REMOTE
 			&& $this->requiresOcmForStorage($cloudId, $share->getSharedWith(), $this->isMarked($share, 'ocm'));
-		$initiatorRequiresOcm = $this->isMarked($share, 'ocmInitiator')
-			&& $this->requiresOcmForStorage(AddressHandler::resolveOcm($this->cloudIdManager, $sharedBy), $sharedBy, true);
-		if (($requiresOcm || $initiatorRequiresOcm) && !$this->appConfig->getValueBool('core', 'ocm_identity_writes')) {
-			throw new GenericShareException('Share recipient or initiator requires compatible OCM readers');
+		$markedInitiator = $this->isMarked($share, 'ocmInitiator');
+		if ($markedInitiator) {
+			$this->requiresOcmForStorage(AddressHandler::resolveOcm($this->cloudIdManager, $sharedBy), $sharedBy, true);
 		}
 		if ($this->alreadyShared($share, $cloudId)) {
 			$message = 'Sharing %1$s failed, because this item is already shared with %2$s';
@@ -202,6 +201,9 @@ class FederatedShareProvider implements IShareProvider, IShareProviderSupportsAl
 		// A registered resolver can replace the selected alias with a legacy address.
 		if ($shareWith !== $share->getSharedWith() && !$requiresOcm && $this->isMarked($share, 'ocm')) {
 			$share->getAttributes()?->setAttribute('federation', 'ocm', false);
+		}
+		if (($markedInitiator || $this->isMarked($share, 'ocm')) && !$this->appConfig->getValueBool('core', 'ocm_identity_writes')) {
+			throw new GenericShareException('Share recipient or initiator requires compatible OCM readers');
 		}
 		$share->setSharedWith($shareWith);
 

@@ -540,10 +540,11 @@ class FederatedShareProviderTest extends \Test\TestCase {
 		$this->provider->delete($created);
 	}
 
-	#[\PHPUnit\Framework\Attributes\TestWith(['ocm'])]
-	#[\PHPUnit\Framework\Attributes\TestWith(['ocmInitiator'])]
-	public function testIncompatibleWriteDisabled(string $marker): void {
-		$id = 'a@issuer.test/realm@cloud.test';
+	#[\PHPUnit\Framework\Attributes\TestWith(['ocm', 'a@issuer.test/realm@cloud.test'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['ocm', 'alice@cloud.test'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['ocmInitiator', 'a@issuer.test/realm@cloud.test'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['ocmInitiator', 'alice@cloud.test'])]
+	public function testMarkedWriteDisabled(string $marker, string $id): void {
 		$share = $this->destinationShare($marker === 'ocm' ? $id : 'bob@third.test');
 		if ($marker === 'ocmInitiator') {
 			$share->setSharedBy($id);
