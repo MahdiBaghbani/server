@@ -245,7 +245,7 @@ class ExternalStorageTest extends \Test\TestCase {
 
 	public static function shareInfoErrorProvider(): array {
 		return [
-			[401, ForbiddenException::class, 'The remote server denied access to the share'],
+			[401, StorageNotAvailableException::class, 'Could not fetch the share info from the remote server'],
 			[403, ForbiddenException::class, 'The remote server denied access to the share'],
 			[404, NotFoundException::class, 'The share was not found on the remote server'],
 			[500, StorageNotAvailableException::class, 'Could not fetch the share info from the remote server'],
