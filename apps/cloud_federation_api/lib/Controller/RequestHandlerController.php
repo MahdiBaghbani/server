@@ -8,6 +8,10 @@
 namespace OCA\CloudFederationAPI\Controller;
 
 use OC\AppFramework\Http\Attributes\FederationRateLimit;
+use OC\Federation\CloudFederationFactory;
+use OC\Federation\CloudFederationShare;
+use OC\Federation\CloudId;
+use OC\Federation\CloudIdManager;
 use OC\Federation\SenderDomainAwareCloudFederationNotification;
 use OC\OCM\OCMSignatoryManager;
 use OCA\CloudFederationAPI\Config;
@@ -28,6 +32,7 @@ use OCP\Federation\Exceptions\ProviderDoesNotExistsException;
 use OCP\Federation\ICloudFederationFactory;
 use OCP\Federation\ICloudFederationNotification;
 use OCP\Federation\ICloudFederationProviderManager;
+use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
 use OCP\Federation\ISenderDomainAwareCloudFederationProvider;
 use OCP\Federation\ISignedCloudFederationProvider;
@@ -42,6 +47,7 @@ use OCP\OCM\Events\OCMNotificationReceivedEvent;
 use OCP\OCM\IOCMDiscoveryService;
 use OCP\Security\Signature\Exceptions\IncomingRequestException;
 use OCP\Security\Signature\IIncomingSignedRequest;
+use OCP\Security\Signature\Model\Signatory;
 use OCP\Share\Exceptions\ShareNotFound;
 use Psr\Log\LoggerInterface;
 
@@ -104,16 +110,30 @@ class RequestHandlerController extends Controller {
 	#[BruteForceProtection(action: 'receiveFederatedShare')]
 	#[FederationRateLimit(limit: 5, period: 1200)]
 	public function addShare($shareWith, $name, $description, $providerId, $owner, $ownerDisplayName, $sharedBy, $sharedByDisplayName, $protocol, $shareType, $resourceType) {
-		if (!$this->appConfig->getValueBool('core', OCMSignatoryManager::APPCONFIG_SIGN_DISABLED, lazy: true)) {
-			try {
-				// if request is signed and well signed, no exceptions are thrown
-				// if request is not signed and host is known for not supporting signed request, no exception are thrown
+		$sender = $shareType === 'user' && in_array($resourceType, ['file', 'folder'], true)
+			? $this->request->getParam('sender') : null;
+		$identities = null;
+		$disabled = $this->appConfig->getValueBool('core', OCMSignatoryManager::APPCONFIG_SIGN_DISABLED, lazy: true);
+		try {
+			$provider = $sender === null ? null : $this->cloudFederationProviderManager->getCloudFederationProvider($resourceType);
+			if ($provider?->getShareType() === 'file') {
+				$senderDisplay = $this->request->getParam('senderDisplayName');
+				if (!is_string($sender) || $sender === '' || !is_string($owner) || !is_string($shareWith)
+					|| !is_string($senderDisplay ?? '') || !is_string($ownerDisplayName ?? '')) {
+					throw new \InvalidArgumentException('Invalid owner or sender');
+				}
+				$identities = $this->incomingFileIdentities($owner, $sender, $disabled);
+				$sharedBy = $sender;
+				$sharedByDisplayName = $senderDisplay;
+			} elseif (!$disabled) {
 				$signedRequest = $this->ocmDiscoveryService->getIncomingSignedRequest($owner);
 				$this->confirmSignedOrigin($signedRequest, 'owner', $owner);
-			} catch (IncomingRequestException $e) {
-				$this->logger->warning('incoming request exception', ['exception' => $e]);
-				return new JSONResponse(['message' => $e->getMessage(), 'validationErrors' => []], Http::STATUS_BAD_REQUEST);
 			}
+		} catch (ProviderDoesNotExistsException $e) {
+			return new JSONResponse(['message' => $e->getMessage()], Http::STATUS_NOT_IMPLEMENTED);
+		} catch (IncomingRequestException|\InvalidArgumentException $e) {
+			$this->logger->warning('incoming request exception', ['exception' => $e]);
+			return new JSONResponse(['message' => $e->getMessage(), 'validationErrors' => []], Http::STATUS_BAD_REQUEST);
 		}
 
 		// check if all required parameters are set
@@ -155,8 +175,16 @@ class RequestHandlerController extends Controller {
 			);
 		}
 
-		$cloudId = $this->cloudIdManager->resolveCloudId($shareWith);
-		$shareWithCloudId = $shareWith; // preserve full cloud ID for factory capability discovery
+		if ($identities !== null) {
+			try {
+				$cloudId = $this->incomingRecipient($shareWith);
+			} catch (\InvalidArgumentException) {
+				return new JSONResponse(['message' => 'Invalid shareWith', 'validationErrors' => []], Http::STATUS_BAD_REQUEST);
+			}
+		} else {
+			$cloudId = $this->cloudIdManager->resolveCloudId($shareWith);
+		}
+		$shareWithCloudId = $shareWith;
 		$shareWith = $cloudId->getUser();
 
 		if ($shareType === 'user') {
@@ -191,12 +219,13 @@ class RequestHandlerController extends Controller {
 
 		// if no explicit display name is given, we use the uid as display name
 		$ownerDisplayName = $ownerDisplayName === null ? $owner : $ownerDisplayName;
-		$sharedByDisplayName = $sharedByDisplayName === null ? $sharedBy : $sharedByDisplayName;
 
 		// sharedBy* parameter is optional, if nothing is set we assume that it is the same user as the owner
 		if ($sharedBy === null) {
 			$sharedBy = $owner;
 			$sharedByDisplayName = $ownerDisplayName;
+		} elseif ($sharedByDisplayName === null) {
+			$sharedByDisplayName = $sharedBy;
 		}
 
 		$ownerDomain = str_contains($owner, '@') ? substr(strrchr($owner, '@'), 1) : null;
@@ -222,10 +251,17 @@ class RequestHandlerController extends Controller {
 		}
 
 		try {
-			$provider = $this->cloudFederationProviderManager->getCloudFederationProvider($resourceType);
-			// Pass the original cloud ID so the factory can discover capabilities without warning.
-			// Then reset shareWith to the local username that shareReceived() needs for user lookup.
-			$share = $this->factory->getCloudFederationShare($shareWithCloudId, $name, $description, $providerId, $owner, $ownerDisplayName, $sharedBy, $sharedByDisplayName, '', $shareType, $resourceType);
+			$provider ??= $this->cloudFederationProviderManager->getCloudFederationProvider($resourceType);
+			$args = [$name, $description, $providerId, $owner, $ownerDisplayName, $sharedBy, $sharedByDisplayName, '', $shareType, $resourceType];
+			$share = $identities !== null && $this->factory instanceof CloudFederationFactory
+				? $this->factory->getCloudFederationShare($cloudId, ...$args)
+				: $this->factory->getCloudFederationShare($shareWithCloudId, ...$args);
+			if ($identities !== null && $share instanceof CloudFederationShare) {
+				$share->setIncomingIdentities(...$identities);
+			} elseif ($identities !== null && (!$this->matchesLegacyIdentity($share->getOwner(), $identities[0])
+				|| !$this->matchesLegacyIdentity($share->getSharedBy(), $identities[1]))) {
+				return new JSONResponse(['message' => 'Cannot preserve owner or sender', 'validationErrors' => []], Http::STATUS_BAD_REQUEST);
+			}
 			$share->setShareWith($shareWith);
 			$share->setProtocol($protocol);
 			if ($provider instanceof IValidationAwareCloudFederationProvider) {
@@ -475,6 +511,107 @@ class RequestHandlerController extends Controller {
 			}
 		}
 		return false;
+	}
+
+	private function incomingRecipient(string $id): ICloudId {
+		$base = rtrim($this->urlGenerator->getBaseUrl(), '/');
+		$server = $this->cloudIdManager->removeProtocolFromUrl($base);
+		$host = explode('/', $server, 2)[0];
+		if (!str_ends_with(strtolower($id), '@' . strtolower($host))
+			|| ($server !== $host && (str_ends_with($id, '@' . $base) || str_ends_with($id, '@' . $server)))) {
+			return $this->cloudIdManager->resolveCloudId($id);
+		}
+		return $this->registeredIdentity($id) ?? CloudId::fromOcm($id);
+	}
+
+	private function matchesLegacyIdentity(string $id, ICloudId $identity): bool {
+		try {
+			return CloudId::matches($identity, $this->cloudIdManager->resolveCloudId($id));
+		} catch (\InvalidArgumentException) {
+			return false;
+		}
+	}
+
+	private function registeredIdentity(string $id): ?ICloudId {
+		return $this->cloudIdManager instanceof CloudIdManager
+			? $this->cloudIdManager->resolveWithRegisteredResolver($id) : null;
+	}
+
+	/** @return array{ICloudId, ?ICloudId, string} Primary identity, OCM alternative and discovery address. */
+	private function identityCandidates(string $id): array {
+		$registered = $this->registeredIdentity($id);
+		if ($registered !== null) {
+			return [$registered, null, $id];
+		}
+
+		try {
+			$legacy = $this->cloudIdManager->resolveCloudId($id);
+			$server = $this->cloudIdManager->removeProtocolFromUrl($legacy->getRemote());
+			if ($legacy->getId() !== rtrim($id, '/') || preg_match('/[?#\x00-\x20\x7f]/', $server)
+				|| !CloudId::isValidAuthority(explode('/', $server, 2)[0])) {
+				$legacy = null;
+			}
+		} catch (\InvalidArgumentException) {
+			$legacy = null;
+		}
+
+		if ($legacy === null) {
+			$ocm = CloudId::fromOcm($id);
+			return [$ocm, null, 'ocm@' . $ocm->getRemote()];
+		}
+		try {
+			$ocm = CloudId::fromOcm($id);
+		} catch (\InvalidArgumentException) {
+			return [$legacy, null, $id];
+		}
+		return [$legacy, CloudId::matches($legacy, $ocm) ? null : $ocm, $id];
+	}
+
+	private function verifyCandidate(string $domain): ?IIncomingSignedRequest {
+		try {
+			return $this->ocmDiscoveryService->getIncomingSignedRequestFromDomain($domain);
+		} catch (IncomingRequestException) {
+			return null;
+		}
+	}
+
+	/** @return array{ICloudId, ICloudId} Owner and sender. */
+	private function incomingFileIdentities(string $owner, string $sender, bool $disabled): array {
+		[$identity, $ocm, $originAddress] = $this->identityCandidates($owner);
+		if ($ocm !== null) {
+			$legacyDomain = Signatory::extractIdentityFromUri($identity->getRemote());
+			$ocmDomain = Signatory::extractIdentityFromUri($ocm->getRemote());
+			if ($disabled || $legacyDomain === $ocmDomain) {
+				throw new IncomingRequestException('Ambiguous share owner');
+			}
+			$legacyRequest = $this->verifyCandidate($legacyDomain);
+			$ocmRequest = $this->verifyCandidate($ocmDomain);
+			if (isset($legacyRequest) === isset($ocmRequest)) {
+				throw new IncomingRequestException('Ambiguous share owner');
+			}
+			$signed = $legacyRequest ?? $ocmRequest;
+			if ($ocmRequest !== null) {
+				$identity = $ocm;
+				$originAddress = 'ocm@' . $ocm->getRemote();
+			}
+		} else {
+			$signed = $disabled ? null : $this->ocmDiscoveryService->getIncomingSignedRequest($originAddress);
+		}
+		if ($signed !== null) {
+			$body = json_decode($signed->getBody(), true);
+			if (($body['owner'] ?? null) !== $owner || ($body['sender'] ?? null) !== $sender) {
+				throw new IncomingRequestException('Owner or sender differs from signed share');
+			}
+		}
+
+		if (!$disabled) {
+			$this->ocmDiscoveryService->confirmRequestOrigin($signed?->getOrigin(), $originAddress);
+		}
+		if ($owner === $sender) {
+			return [$identity, $identity];
+		}
+		[$primarySender, $ocmSender] = $this->identityCandidates($sender);
+		return [$identity, $ocmSender ?? $primarySender];
 	}
 
 	/**

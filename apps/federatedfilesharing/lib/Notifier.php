@@ -82,8 +82,8 @@ class Notifier implements INotifier {
 				$params = $notification->getSubjectParameters();
 				$displayName = (count($params) > 3) ? $params[3] : '';
 				if ($params[0] !== $params[1] && $params[1] !== null) {
-					$remoteInitiator = $this->createRemoteUser($params[0], $displayName);
-					$remoteOwner = $this->createRemoteUser($params[1]);
+					$remoteInitiator = $params[4]['sender'] ?? $this->createRemoteUser($params[0], $displayName);
+					$remoteOwner = $params[4]['owner'] ?? $this->createRemoteUser($params[1]);
 					$params[3] = $remoteInitiator['name'] . '@' . $remoteInitiator['server'];
 					$params[4] = $remoteOwner['name'] . '@' . $remoteOwner['server'];
 
@@ -100,7 +100,7 @@ class Notifier implements INotifier {
 						]
 					);
 				} else {
-					$remoteOwner = $this->createRemoteUser($params[0], $displayName);
+					$remoteOwner = $params[4]['owner'] ?? $this->createRemoteUser($params[0], $displayName);
 					$params[3] = $remoteOwner['name'] . '@' . $remoteOwner['server'];
 
 					$notification->setRichSubject(

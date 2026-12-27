@@ -9,10 +9,13 @@ namespace OC\Federation;
 
 use OCP\Constants;
 use OCP\Federation\ICloudFederationShare;
+use OCP\Federation\ICloudId;
 use OCP\OCM\Permissions;
 use OCP\Share\IShare;
 
 class CloudFederationShare implements ICloudFederationShare {
+	/** @var array{ICloudId, ICloudId}|null */
+	private ?array $incomingIdentities = null;
 	private $share = [
 		'shareWith' => '',
 		'shareType' => '',
@@ -34,7 +37,7 @@ class CloudFederationShare implements ICloudFederationShare {
 	 *
 	 * @param string $shareWith
 	 * @param string $name resource name (e.g. document.odt)
-	 * @param string $description share description (optional)
+	 * @param string|null $description share description (optional)
 	 * @param string $providerId resource UID on the provider side
 	 * @param string $owner provider specific UID of the user who owns the resource
 	 * @param string $ownerDisplayName display name of the user who shared the item
@@ -133,7 +136,7 @@ class CloudFederationShare implements ICloudFederationShare {
 	/**
 	 * set resource description (optional)
 	 *
-	 * @param string $description
+	 * @param string|null $description
 	 *
 	 * @since 14.0.0
 	 */
@@ -163,7 +166,17 @@ class CloudFederationShare implements ICloudFederationShare {
 	 */
 	#[\Override]
 	public function setOwner($owner) {
+		$this->incomingIdentities = null;
 		$this->share['owner'] = $owner;
+	}
+
+	public function setIncomingIdentities(ICloudId $owner, ICloudId $sender): void {
+		$this->incomingIdentities = [$owner, $sender];
+	}
+
+	/** @return array{ICloudId, ICloudId}|null */
+	public function getIncomingIdentities(): ?array {
+		return $this->incomingIdentities;
 	}
 
 	/**
@@ -187,6 +200,7 @@ class CloudFederationShare implements ICloudFederationShare {
 	 */
 	#[\Override]
 	public function setSharedBy($sharedBy) {
+		$this->incomingIdentities = null;
 		$this->share['sharedBy'] = $sharedBy;
 		$this->share['sender'] = $sharedBy;
 	}

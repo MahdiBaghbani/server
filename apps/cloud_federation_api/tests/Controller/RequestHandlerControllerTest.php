@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace OCA\CloudFederationAPI\Tests\Controller;
 
+use OC\Federation\CloudFederationShare;
 use OC\OCM\OCMSignatoryManager;
 use OCA\CloudFederationAPI\Config;
 use OCA\CloudFederationAPI\Controller\RequestHandlerController;
@@ -36,12 +37,15 @@ use OCP\OCM\Events\OCMNotificationReceivedEvent;
 use OCP\OCM\IOCMDiscoveryService;
 use OCP\Security\Signature\Exceptions\IncomingRequestException;
 use OCP\Security\Signature\IIncomingSignedRequest;
+use OCP\Server;
 use OCP\Share\Exceptions\ShareNotFound;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
 use Test\TestCase;
 
 class RequestHandlerControllerTest extends TestCase {
+	private IRequest&MockObject $request;
 	private IUserManager&MockObject $userManager;
 	private ICloudFederationProviderManager&MockObject $providerManager;
 	private ICloudFederationProvider&MockObject $provider;
@@ -77,7 +81,7 @@ class RequestHandlerControllerTest extends TestCase {
 
 		$this->providerManager->method('getCloudFederationProvider')
 			->willReturnCallback(fn (?string $resourceType): ICloudFederationProvider => match ($resourceType) {
-				'file' => $this->provider,
+				'file', 'calendar' => $this->provider,
 				'circle' => $this->senderDomainAwareProvider,
 				default => throw new ProviderDoesNotExistsException($resourceType),
 			});
@@ -92,9 +96,10 @@ class RequestHandlerControllerTest extends TestCase {
 				$this->dispatchedEvents[] = $event;
 			});
 
+		$this->request = $this->createMock(IRequest::class);
 		$this->controller = new RequestHandlerController(
 			'cloud_federation_api',
-			$this->createMock(IRequest::class),
+			$this->request,
 			$this->createMock(LoggerInterface::class),
 			$this->userManager,
 			$this->createMock(IGroupManager::class),
@@ -120,6 +125,11 @@ class RequestHandlerControllerTest extends TestCase {
 	}
 
 	public function testAddShareLogsCriticalAction(): void {
+		$signed = $this->createMock(IIncomingSignedRequest::class);
+		$signed->method('getOrigin')->willReturn('remote.example');
+		$signed->method('getBody')->willReturn('{"owner":"alice@remote.example"}');
+		$this->ocmDiscoveryService->expects($this->once())->method('getIncomingSignedRequest')->with('alice@remote.example')->willReturn($signed);
+		$this->ocmDiscoveryService->expects($this->once())->method('confirmRequestOrigin')->with('remote.example', 'alice@remote.example');
 		$this->config->method('getSupportedShareTypes')->with('file')->willReturn(['user']);
 		$cloudId = $this->createMock(ICloudId::class);
 		$cloudId->method('getUser')->willReturn('bob');
@@ -157,6 +167,47 @@ class RequestHandlerControllerTest extends TestCase {
 			'shareType' => 'user',
 			'shareWith' => 'bob',
 		], $auditEvents[0]->getParameters());
+	}
+
+	#[TestWith(data: ['calendar', 'calendar', 'legacy@remote.example', 'Legacy'])]
+	#[TestWith(data: ['file', 'calendar', 'legacy@remote.example', 'Legacy'])]
+	#[TestWith(data: ['file', 'file', 'sender@remote.example', 'Sender'])]
+	public function testCustomFactoryReceivesOriginalAddress(string $resource, string $providerType, string $sharedBy, string $displayName): void {
+		$this->provider->expects($this->once())->method('shareReceived')->with(self::callback(
+			static fn (ICloudFederationShare $share) => $share->getShareWith() === 'bob'
+				&& $share->getSharedBy() === $sharedBy && $share->getSharedByDisplayName() === $displayName
+		));
+		self::assertSame(Http::STATUS_CREATED, $this->addShareWithCustomFactory($resource, $providerType, 'alice@remote.example', 'sender@remote.example'));
+	}
+
+	#[TestWith(data: ['alice@remote.example', 'sender@remote.example', Http::STATUS_CREATED])]
+	#[TestWith(data: ['álîce@remote.example', 'sender@remote.example', Http::STATUS_BAD_REQUEST])]
+	#[TestWith(data: ['alice@remote.example', 'sender@issuer.example/team@remote.example', Http::STATUS_BAD_REQUEST])]
+	public function testForeignShareRequiresLegacyCompatibleIdentities(string $owner, string $sender, int $status): void {
+		$share = $this->createMock(ICloudFederationShare::class);
+		$share->method('getOwner')->willReturn($owner);
+		$share->method('getSharedBy')->willReturn($sender);
+		$this->provider->expects($status === Http::STATUS_CREATED ? self::once() : self::never())->method('shareReceived');
+		self::assertSame($status, $this->addShareWithCustomFactory('file', 'file', $owner, $sender, $share));
+	}
+
+	private function addShareWithCustomFactory(string $resource, string $providerType, string $owner, string $sender, ?ICloudFederationShare $share = null): int {
+		$this->provider->method('getShareType')->willReturn($providerType);
+		$this->request->method('getParam')->willReturnMap([['sender', null, $sender], ['senderDisplayName', null, 'Sender']]);
+		$this->config->method('getSupportedShareTypes')->willReturn(['user']);
+		$manager = Server::get(ICloudIdManager::class);
+		$this->cloudIdManager->method('resolveCloudId')->willReturnCallback($manager->resolveCloudId(...));
+		$this->cloudIdManager->method('removeProtocolFromUrl')->willReturnCallback($manager->removeProtocolFromUrl(...));
+		$this->userManager->method('getUserNameFromLoginName')->willReturnArgument(0);
+		$this->userManager->method('userExists')->willReturn(true);
+		$recipient = 'bob@local.example/team@other.example';
+		$this->factory->expects(self::once())->method('getCloudFederationShare')->with($recipient)->willReturnCallback(
+			static fn (...$args) => $share ?? new CloudFederationShare(...array_slice($args, 0, 8))
+		);
+		$response = $this->controller->addShare($recipient, 'Events', null, '12',
+			$owner, 'Alice', 'legacy@remote.example', 'Legacy',
+			['name' => 'webdav', 'options' => ['sharedSecret' => 'secret']], 'user', $resource);
+		return $response->getStatus();
 	}
 
 	public function testAddShareWithMissingArgumentsDoesNotLog(): void {

@@ -67,6 +67,15 @@ class CloudIdManager implements ICloudIdManager {
 		}
 	}
 
+	public function resolveWithRegisteredResolver(string $cloudId): ?ICloudId {
+		foreach ($this->cloudIdResolvers as $resolver) {
+			if ($resolver->isValidCloudId($cloudId)) {
+				return $resolver->resolveCloudId($cloudId);
+			}
+		}
+		return null;
+	}
+
 	/**
 	 * @param string $cloudId
 	 * @return ICloudId
@@ -76,10 +85,9 @@ class CloudIdManager implements ICloudIdManager {
 	public function resolveCloudId(string $cloudId): ICloudId {
 		// TODO magic here to get the url and user instead of just splitting on @
 
-		foreach ($this->cloudIdResolvers as $resolver) {
-			if ($resolver->isValidCloudId($cloudId)) {
-				return $resolver->resolveCloudId($cloudId);
-			}
+		$resolved = $this->resolveWithRegisteredResolver($cloudId);
+		if ($resolved !== null) {
+			return $resolved;
 		}
 
 		if (!$this->isValidCloudId($cloudId)) {
@@ -198,29 +206,21 @@ class CloudIdManager implements ICloudIdManager {
 			$remote = rtrim($this->urlGenerator->getAbsoluteURL('/'), '/');
 		}
 
-		// note that for remote id's we don't strip the protocol for the remote we use to construct the CloudId
-		// this way if a user has an explicit non-https cloud id this will be preserved
-		// we do still use the version without protocol for looking up the display name
-		$remote = $this->stripShareLinkFragments($remote);
-		$host = $this->removeProtocolFromUrl($remote);
-		$remote = $this->ensureDefaultProtocol($remote);
+		$remote = $this->ensureDefaultProtocol($this->stripShareLinkFragments($remote));
+		$id = $user . '@' . $this->removeProtocolFromUrl($remote, true);
+		if (!$isLocal) {
+			return new CloudId($id, $user, $remote);
+		}
 
-		$key = $user . '@' . ($isLocal ? 'local' : $host);
+		$key = $user . '@local';
 		$cached = $this->cache[$key] ?? $this->memCache->get($key);
-		if ($cached) {
+		// Older servers could cache a remote named 'local' under this key.
+		if ($cached && $cached['remote'] === $remote && $cached['displayName'] !== null) {
 			$this->cache[$key] = $cached; // put items from memcache into local cache
 			return new CloudId($cached['id'], $cached['user'], $cached['remote'], $cached['displayName']);
 		}
 
-		if ($isLocal) {
-			$localUser = $this->userManager->get($user);
-			$displayName = $localUser ? $localUser->getDisplayName() : '';
-		} else {
-			$displayName = null;
-		}
-
-		// For the visible cloudID we only strip away https
-		$id = $user . '@' . $this->removeProtocolFromUrl($remote, true);
+		$displayName = $this->userManager->get($user)?->getDisplayName() ?? '';
 
 		$data = [
 			'id' => $id,

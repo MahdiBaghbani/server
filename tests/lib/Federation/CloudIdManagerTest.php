@@ -16,7 +16,10 @@ use OCP\EventDispatcher\IEventDispatcher;
 use OCP\Federation\ICloudIdManager;
 use OCP\ICacheFactory;
 use OCP\IURLGenerator;
+use OCP\IUser;
 use OCP\IUserManager;
+use OCP\User\Events\UserChangedEvent;
+use PHPUnit\Framework\Attributes\TestWith;
 use Test\TestCase;
 
 class CloudIdManagerTest extends TestCase {
@@ -30,6 +33,7 @@ class CloudIdManagerTest extends TestCase {
 	private $cloudIdManager;
 	/** @var ICacheFactory|\PHPUnit\Framework\MockObject\MockObject */
 	private $cacheFactory;
+	private ArrayCache $memCache;
 
 	#[\Override]
 	protected function setUp(): void {
@@ -39,9 +43,13 @@ class CloudIdManagerTest extends TestCase {
 		$this->urlGenerator = $this->createMock(IURLGenerator::class);
 		$this->userManager = $this->createMock(IUserManager::class);
 
+		$this->memCache = new ArrayCache('');
 		$this->cacheFactory = $this->createMock(ICacheFactory::class);
 		$this->cacheFactory->method('createDistributed')
-			->willReturn(new ArrayCache(''));
+			->willReturnMap([
+				['cloud_id_', $this->memCache],
+				['cloudid_name_', new ArrayCache('')],
+			]);
 
 		$this->cloudIdManager = new CloudIdManager(
 			$this->cacheFactory,
@@ -168,5 +176,52 @@ class CloudIdManagerTest extends TestCase {
 
 		$this->assertEquals($id, $cloudId->getId(), 'Cloud ID');
 		$this->assertEquals($expectedRemoteId, $cloudId->getRemote(), 'Remote URL');
+	}
+
+	public static function collidingCloudIdProvider(): iterable {
+		foreach ([
+			[['test', 'http://example.com'], ['test', 'https://example.com']],
+			[['test', 'https://issuer.example/realm@cloud.example'], ['test@issuer.example/realm', 'https://cloud.example']],
+			[['test', null], ['test', 'https://local']],
+		] as [$first, $second]) {
+			yield [$first, $second];
+			yield [$second, $first];
+		}
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider('collidingCloudIdProvider')]
+	public function testGetCloudIdKeepsCollidingIdsApart(array $first, array $second): void {
+		$this->urlGenerator->method('getAbsoluteURL')->willReturn('https://example.com/');
+		$this->cloudIdManager->getCloudId(...$first);
+		$id = $this->cloudIdManager->getCloudId(...$second);
+
+		$this->assertSame($second[0], $id->getUser());
+		$this->assertSame($second[1] ?? 'https://example.com', $id->getRemote());
+	}
+
+	#[TestWith(['https://local', null])]
+	#[TestWith(['https://old.example.com', 'Old'])]
+	public function testGetLocalCloudIdReplacesStaleCache(string $cachedRemote, ?string $cachedName): void {
+		$this->memCache->set('test@local', [
+			'id' => 'test@local',
+			'user' => 'test',
+			'remote' => $cachedRemote,
+			'displayName' => $cachedName,
+		]);
+		$this->urlGenerator->method('getAbsoluteURL')->willReturn('https://local/');
+		$this->contactsManager->method('search')->willReturn([]);
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('test');
+		$user->expects($this->exactly(2))
+			->method('getDisplayName')
+			->willReturn('Initial', 'Updated');
+		$this->userManager->method('get')->with('test')->willReturn($user);
+
+		$this->assertSame('Initial@local', $this->cloudIdManager->getCloudId('test', null)->getDisplayId());
+		$this->assertSame('Initial@local', $this->cloudIdManager->getCloudId('test', null)->getDisplayId());
+
+		$this->cloudIdManager->handleUserEvent(new UserChangedEvent($user, 'displayName', 'Updated', 'Initial'));
+
+		$this->assertSame('Updated@local', $this->cloudIdManager->getCloudId('test', null)->getDisplayId());
 	}
 }

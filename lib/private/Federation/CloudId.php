@@ -22,6 +22,34 @@ class CloudId implements ICloudId {
 	) {
 	}
 
+	public static function fromOcm(string $id): self {
+		$at = strrpos($id, '@');
+		if (!$at || !mb_check_encoding($id, 'UTF-8') || preg_match('/[\x00-\x1f\x7f]/', $id)) {
+			throw new \InvalidArgumentException('Invalid OCM address');
+		}
+		$authority = substr($id, $at + 1);
+		if (!self::isValidAuthority($authority)) {
+			throw new \InvalidArgumentException('Invalid OCM authority');
+		}
+		return new self($id, substr($id, 0, $at), 'https://' . $authority);
+	}
+
+	public static function isValidAuthority(string $authority): bool {
+		if (!preg_match('/^(\[[0-9a-fA-F:.]+\]|[^:]+)(?::([0-9]{1,5}))?$/D', $authority, $parts)) {
+			return false;
+		}
+		if (isset($parts[2]) && ((int)$parts[2] < 1 || (int)$parts[2] > 65535)) {
+			return false;
+		}
+		return $parts[1][0] === '['
+			? filter_var(substr($parts[1], 1, -1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+			: filter_var($parts[1], FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) !== false;
+	}
+
+	public static function matches(ICloudId $left, ICloudId $right): bool {
+		return $left->getUser() === $right->getUser() && $left->getRemote() === $right->getRemote();
+	}
+
 	/**
 	 * The full remote cloud id
 	 *

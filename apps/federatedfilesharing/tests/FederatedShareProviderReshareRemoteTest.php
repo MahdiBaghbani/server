@@ -10,17 +10,26 @@ namespace OCA\FederatedFileSharing\Tests;
 
 use LogicException;
 use OC\Federation\CloudId;
+use OC\Federation\CloudIdManager;
+use OC\Files\Storage\StorageFactory;
 use OC\Share20\Share;
 use OCA\FederatedFileSharing\AddressHandler;
 use OCA\FederatedFileSharing\FederatedShareProvider;
 use OCA\FederatedFileSharing\Notifications;
+use OCA\FederatedFileSharing\OCM\CloudFederationProviderFiles;
 use OCA\FederatedFileSharing\TokenHandler;
+use OCA\Files_Sharing\External\ExternalShare;
+use OCA\Files_Sharing\External\ExternalShareMapper;
+use OCA\Files_Sharing\External\Manager;
+use OCA\Files_Sharing\External\MountProvider;
 use OCA\Files_Sharing\External\Storage as ExternalStorage;
 use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\Constants;
+use OCP\Contacts\IManager as IContactsManager;
 use OCP\DB\IResult;
 use OCP\DB\QueryBuilder\IExpressionBuilder;
 use OCP\DB\QueryBuilder\IQueryBuilder;
+use OCP\EventDispatcher\IEventDispatcher;
 use OCP\Federation\ICloudFederationProviderManager;
 use OCP\Federation\ICloudIdManager;
 use OCP\Files\Folder;
@@ -28,12 +37,20 @@ use OCP\Files\IRootFolder;
 use OCP\Files\Mount\IMountPoint;
 use OCP\GlobalScale\IConfig as GlobalScaleConfig;
 use OCP\IAppConfig;
+use OCP\ICacheFactory;
 use OCP\IConfig;
 use OCP\IDBConnection;
 use OCP\IL10N;
+use OCP\IURLGenerator;
+use OCP\IUser;
 use OCP\IUserManager;
+use OCP\OCM\Exceptions\OCMProviderException;
+use OCP\OCM\IOCMDiscoveryService;
 use OCP\Server;
+use OCP\Share\Exceptions\GenericShareException;
 use OCP\Share\IShare;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -87,6 +104,108 @@ class FederatedShareProviderReshareRemoteTest extends \Test\TestCase {
 			Server::get(ITimeFactory::class),
 			$appConfig,
 		);
+	}
+
+	public static function storedOwners(): iterable {
+		$remote = 'other.example';
+		yield 'legacy label' => ['Jane Doe', $remote, false, true];
+		yield 'legacy path' => ['a', 'source.example/team@other.example', false, true];
+		yield 'nested' => ['a@source.example/team', $remote, true, true];
+		yield 'incompatible subfolder' => ['Zoë', 'other.example/Team', true, false];
+		yield 'nested write disabled' => ['a@source.example/team', $remote, false, false, 5, 'abc-12'];
+		yield 'unicode write disabled' => ['Zoë', $remote, false, false];
+		yield '64 characters' => [str_repeat('ë', 50), $remote, true, true, 64, 'abc-12'];
+		yield 'link mount' => ['jane', $remote, false, true, 5, ''];
+		yield 'owner too long' => [str_repeat('ë', 51), $remote, true, false];
+		yield 'initiator too long' => ['jane', $remote, true, false, 65];
+	}
+
+	#[Group('DB')]
+	#[DataProvider('storedOwners')]
+	public function testStoredOwner(string $owner, string $server, bool $writes, bool $allowed, int $length = 5, string $remoteId = '10'): void {
+		$db = Server::get(IDBConnection::class);
+		$ids = new CloudIdManager($this->createMock(ICacheFactory::class), $this->createMock(IEventDispatcher::class),
+			$this->createMock(IContactsManager::class), $this->createMock(IURLGenerator::class), $this->userManager);
+		$remote = 'https://' . $server;
+		$appConfig = $this->createMock(IAppConfig::class);
+		$appConfig->method('getValueBool')->willReturnCallback(static function ($app, $key, $default) use (&$writes) {
+			return $app === 'core' && $key === 'ocm_identity_writes' ? $writes : $default;
+		});
+		$handler = new AddressHandler($this->createMock(IURLGenerator::class), $this->l10n, $ids, $this->userManager);
+		$provider = new FederatedShareProvider($db, $handler, $this->notifications, $this->tokenHandler,
+			$this->l10n, $this->rootFolder, $this->config, $this->userManager, $ids, $this->gsConfig,
+			$this->cloudFederationProviderManager, $this->logger, Server::get(ITimeFactory::class), $appConfig);
+		$discovery = $this->createMock(IOCMDiscoveryService::class);
+		$discovery->method('discover')->willThrowException(new OCMProviderException());
+		$this->overwriteService(IOCMDiscoveryService::class, $discovery);
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('alice');
+		$row = new ExternalShare();
+		$row->generateId();
+		$row->setOwner($owner);
+		$row->setRemote($remote . '/');
+		$row->setRemoteId($remoteId);
+		$row->setName('Report');
+		$row->setMountpoint('/Report');
+		$row->setShareWith($user);
+		$row->setRefreshToken('external');
+		$row->setAccepted(IShare::STATUS_ACCEPTED);
+		$db->beginTransaction();
+		try {
+			$mapper = Server::get(ExternalShareMapper::class);
+			$mapper->insert($row);
+			$mounts = new MountProvider($db, fn () => $this->createMock(Manager::class), $ids, $this->config);
+			$mount = $mounts->getMountsForUser($user, new StorageFactory())[0];
+			$storage = $mount->getStorage();
+			self::assertInstanceOf(ExternalStorage::class, $storage);
+			self::assertSame([$owner, $remote], [$storage->getRemoteUser(), $storage->getRemote()]);
+			$node = $this->createMock(Folder::class);
+			$node->method('getId')->willReturn(1000);
+			$node->method('getName')->willReturn('Report');
+			$node->method('getInternalPath')->willReturn('');
+			$node->method('getStorage')->willReturn($storage);
+			$node->method('getMountPoint')->willReturn($mount);
+			$share = new Share($this->rootFolder, $this->userManager);
+			$share->setNode($node)->setSharedWith('bob@destination.test')->setShareOwner('alice')
+				->setSharedBy(str_repeat('a', $length))->setShareType(IShare::TYPE_REMOTE)
+				->setToken('outgoing')->setPermissions(Constants::PERMISSION_READ);
+			if ($remoteId === '') {
+				$this->notifications->expects($this->never())->method('requestReShare');
+				$this->notifications->expects($this->once())->method('sendRemoteShare')->willReturn(true);
+				self::assertSame('alice', $provider->create($share)->getShareOwner());
+				return;
+			}
+			$this->notifications->expects($this->never())->method('sendRemoteShare');
+			$this->notifications->expects($allowed ? $this->once() : $this->never())->method('requestReShare')
+				->with('external', $remoteId, self::anything(), $remote . '/')->willReturn(['reshared', '20']);
+			if (!$allowed) {
+				try {
+					$provider->create($share);
+					self::fail('Expected reshare refusal');
+				} catch (GenericShareException) {
+					$qb = $db->getQueryBuilder();
+					$result = $qb->select('id')->from('share')
+						->where($qb->expr()->eq('token', $qb->createNamedParameter('outgoing')))
+						->executeQuery();
+					self::assertFalse($result->fetchOne());
+				}
+				return;
+			}
+			$id = $provider->create($share)->getId();
+			$writes = false;
+			$reloaded = $provider->getShareById($id);
+			self::assertSame($owner . '@' . $server, $reloaded->getShareOwner());
+			$this->notifications->expects($this->once())->method('sendPermissionChange')->with($remote, '20', 'reshared', 3);
+			$this->notifications->expects($this->once())->method('sendRevokeShare')->with($remote, '20', 'reshared');
+			$reloaded->setAttributes(null);
+			$provider->update($reloaded->setPermissions(3));
+			$identity = Server::get(CloudFederationProviderFiles::class)->getFederationIdFromSharedSecret('reshared', []);
+			self::assertSame($remote, $ids->resolveCloudId($identity)->getRemote());
+			$provider->delete($provider->getShareById($id));
+			self::assertSame($owner, $mapper->getById($row->getId())->getOwner());
+		} finally {
+			$db->rollBack();
+		}
 	}
 
 	/**
@@ -383,6 +502,7 @@ class FederatedShareProviderReshareRemoteTest extends \Test\TestCase {
 
 		$qb2 = $this->createMock(IQueryBuilder::class);
 		$qb2->method('select')->willReturnSelf();
+		$qb2->method('innerJoin')->willReturnSelf();
 		$qb2->method('from')->willReturnSelf();
 		$qb2->method('where')->willReturnSelf();
 		$qb2->method('expr')->willReturn($expr2);
