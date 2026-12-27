@@ -140,6 +140,20 @@ export default class Share {
 	}
 
 	/**
+	 * Get the resolved user of a remote share
+	 */
+	get shareWithUser(): string | undefined {
+		return this._share.share_with_user
+	}
+
+	/**
+	 * Get the resolved server of a remote share
+	 */
+	get shareWithServer(): string | undefined {
+		return this._share.share_with_server
+	}
+
+	/**
 	 * Get the share with entity link
 	 */
 	get shareWithLink(): string {

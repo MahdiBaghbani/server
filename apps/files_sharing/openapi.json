@@ -681,6 +681,12 @@
                     "share_with_link": {
                         "type": "string"
                     },
+                    "share_with_server": {
+                        "type": "string"
+                    },
+                    "share_with_user": {
+                        "type": "string"
+                    },
                     "status": {
                         "type": "object",
                         "required": [
@@ -1061,6 +1067,12 @@
                                         ],
                                         "properties": {
                                             "server": {
+                                                "type": "string"
+                                            },
+                                            "user": {
+                                                "type": "string"
+                                            },
+                                            "ocmContact": {
                                                 "type": "string"
                                             }
                                         }
@@ -1956,6 +1968,12 @@
                                             "true"
                                         ],
                                         "description": "Send a mail to the recipient"
+                                    },
+                                    "ocmContact": {
+                                        "type": "string",
+                                        "nullable": true,
+                                        "default": null,
+                                        "description": "Identifier of the selected OCM contact address"
                                     }
                                 }
                             }
@@ -3544,6 +3562,15 @@
                         "name": "lookup",
                         "in": "query",
                         "description": "If a global lookup should be performed too",
+                        "schema": {
+                            "type": "boolean",
+                            "default": false
+                        }
+                    },
+                    {
+                        "name": "ocmContacts",
+                        "in": "query",
+                        "description": "Whether the client submits the selected OCM contact with the share",
                         "schema": {
                             "type": "boolean",
                             "default": false

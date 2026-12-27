@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
+import { t } from '@nextcloud/l10n'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import SharingDetailsTab from './SharingDetailsTab.vue'
 import SharesMixin from '../mixins/SharesMixin.js'
+import Share from '../models/Share.ts'
 import Config from '../services/ConfigService.ts'
 
 type Ctx = ReturnType<typeof buildContext>
@@ -56,6 +58,30 @@ function buildContext(overrides: Partial<Ctx> = {}) {
 async function callSaveShare(ctx: Ctx) {
 	return SharingDetailsTab.methods.saveShare.call(ctx)
 }
+
+describe('SharingDetailsTab.title — remote destination', () => {
+	beforeEach(() => {
+		vi.stubGlobal('t', t)
+	})
+
+	afterEach(() => {
+		vi.unstubAllGlobals()
+	})
+
+	const resolved = { share_with_user: 'a@issuer.example/realm', share_with_server: 'cloud.example' }
+
+	it.each([
+		['resolved', false, 'alias@other.example', { share_with_user: 'a', share_with_server: 'cloud.example/Team' }, 'a on remote server cloud.example/Team'],
+		['resolved internal', true, 'a@cloud.example', { share_with_user: 'a', share_with_server: 'cloud.example' }, 'a'],
+		['address-like internal', true, 'a@issuer.example/realm@cloud.example', resolved, 'a@issuer.example/realm on remote server cloud.example'],
+		['unresolved', false, 'a@cloud.example', {}, 'a on remote server cloud.example'],
+		['ambiguous unresolved', false, 'a@issuer.example/realm@cloud.example', {}, 'a@issuer.example/realm@cloud.example'],
+	])('shows the %s destination', (_, showFederatedSharesAsInternal, address, destination, expected) => {
+		const share = new Share({ share_type: 6, share_with: address, ...destination })
+		const ctx = { share, config: { showFederatedSharesAsInternal } }
+		expect(SharingDetailsTab.computed.title.call(ctx as never)).toBe(`Share with ${expected}`)
+	})
+})
 
 describe('SharingDetailsTab.saveShare — password guard', () => {
 	beforeEach(() => {

@@ -7,11 +7,16 @@
 
 namespace OC\Collaboration\Collaborators;
 
+use OC\Core\AppInfo\ConfigLexicon;
+use OC\Federation\CloudId;
+use OC\Federation\CloudIdManager;
 use OCA\Federation\TrustedServers;
 use OCP\Collaboration\Collaborators\ISearchPlugin;
 use OCP\Collaboration\Collaborators\ISearchResult;
 use OCP\Collaboration\Collaborators\SearchResultType;
+use OCP\Constants;
 use OCP\Contacts\IManager;
+use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
 use OCP\IAppConfig;
 use OCP\IConfig;
@@ -38,127 +43,246 @@ class RemotePlugin implements ISearchPlugin {
 	}
 
 	#[\Override]
-	public function search(string $search, int $limit, int $offset, ISearchResult $searchResult): bool {
-		$result = ['wide' => [], 'exact' => []];
+	public function search(string $search, int $limit, int $offset, ISearchResult $searchResult, bool $ocmContacts = false): bool {
 		$resultType = new SearchResultType('remotes');
+		$allowSelection = $ocmContacts && $this->appConfig->getValueBool('core', ConfigLexicon::OCM_IDENTITY_WRITES);
+		$cardLimit = $ocmContacts ? max($limit, Constants::SHARING_MAX_AUTOCOMPLETE_RESULTS_DEFAULT) : $limit;
+		$cardOffset = $ocmContacts ? 0 : $offset;
+		$matches = $exact = $ids = [];
+		$hiddenMatch = false;
 
-		// Search in contacts
-		$addressBookContacts = $this->contactsManager->search($search, ['CLOUD', 'FN', 'EMAIL'], [
-			'limit' => $limit,
-			'offset' => $offset,
-			'enumeration' => false,
-			'fullmatch' => false,
-		]);
-		foreach ($addressBookContacts as $contact) {
-			if (isset($contact['isLocalSystemBook']) || isset($contact['isVirtualAddressbook'])) {
-				continue;
+		// CardDAV pages each book separately. Count distinct suggestions across those batches.
+		do {
+			$contacts = $this->contactsManager->search(mb_strcut($search, 0, 254), ['CLOUD', 'FN', 'EMAIL'], [
+				'types' => true,
+				'limit' => $ocmContacts ? $cardLimit + 1 : $cardLimit,
+				'offset' => $cardOffset,
+				'enumeration' => false,
+				'fullmatch' => false,
+			]);
+			[$batch, $moreCards, $hidden] = $this->contactMatches($contacts, $search, $cardLimit, $ocmContacts, $allowSelection);
+			$hiddenMatch = $hiddenMatch || $hidden;
+			if (!$this->shareeEnumeration) {
+				$batch['wide'] = [];
 			}
-			if (isset($contact['CLOUD'])) {
-				$cloudIds = $contact['CLOUD'];
-				if (is_string($cloudIds)) {
-					$cloudIds = [$cloudIds];
-				}
-				$lowerSearch = strtolower($search);
-				foreach ($cloudIds as $cloudId) {
-					$cloudIdType = '';
-					if (\is_array($cloudId)) {
-						$cloudIdData = $cloudId;
-						$cloudId = $cloudIdData['value'];
-						$cloudIdType = $cloudIdData['type'];
-					}
-					try {
-						[$remoteUser, $serverUrl] = $this->splitUserRemote($cloudId);
-					} catch (\InvalidArgumentException $e) {
-						continue;
-					}
-
-					$localUser = $this->userManager->get($remoteUser);
-					if ($localUser !== null && $localUser->isEnabled() && $remoteUser !== $this->userId && $cloudId === $localUser->getCloudId()) {
-						$result['wide'][] = [
-							'label' => $contact['FN'],
-							'uuid' => $contact['UID'],
-							'value' => [
-								'shareType' => IShare::TYPE_USER,
-								'shareWith' => $remoteUser
-							],
-							'shareWithDisplayNameUnique' => $contact['EMAIL'] !== null && $contact['EMAIL'] !== '' ? $contact['EMAIL'] : $contact['UID'],
-						];
-					}
-
-					$emailMatch = false;
-					if (isset($contact['EMAIL'])) {
-						$emails = is_array($contact['EMAIL']) ? $contact['EMAIL'] : [$contact['EMAIL']];
-						foreach ($emails as $email) {
-							if (is_string($email) && strtolower($email) === $lowerSearch) {
-								$emailMatch = true;
-								break;
-							}
-						}
-					}
-					if ($emailMatch || strtolower($contact['FN']) === $lowerSearch || strtolower($cloudId) === $lowerSearch) {
-						if (strtolower($cloudId) === $lowerSearch) {
-							$searchResult->markExactIdMatch($resultType);
-						}
-						$result['exact'][] = [
-							'label' => $contact['FN'] . " ($cloudId)",
-							'uuid' => $contact['UID'],
-							'name' => $contact['FN'],
-							'type' => $cloudIdType,
-							'value' => [
-								'shareType' => IShare::TYPE_REMOTE,
-								'shareWith' => $cloudId,
-								'server' => $serverUrl,
-								'isTrustedServer' => $this->trustedServers?->isTrustedServer($serverUrl) ?? false,
-							],
-						];
-					} else {
-						$result['wide'][] = [
-							'label' => $contact['FN'] . " ($cloudId)",
-							'uuid' => $contact['UID'],
-							'name' => $contact['FN'],
-							'type' => $cloudIdType,
-							'value' => [
-								'shareType' => IShare::TYPE_REMOTE,
-								'shareWith' => $cloudId,
-								'server' => $serverUrl,
-								'isTrustedServer' => $this->trustedServers?->isTrustedServer($serverUrl) ?? false,
-							],
-						];
-					}
-				}
+			if (!$ocmContacts) {
+				break;
 			}
-		}
 
-		if (!$this->shareeEnumeration) {
-			$result['wide'] = [];
+			$previous = count($matches);
+			$ids += array_diff_key($batch['id'], $matches);
+			$exact += $ids + array_diff_key($batch['exact'], $matches);
+			$matches += $exact + $batch['wide'];
+			$cardOffset += $cardLimit;
+
+			// A batch without eligible addresses ends the current page, even for an empty query.
+			if ($moreCards && count($matches) === $previous) {
+				$matches = array_pad($matches, $previous + $limit - $previous % $limit, null);
+			}
+		} while ($moreCards && count($matches) < $offset + $limit);
+
+		if ($ocmContacts) {
+			$page = array_filter(array_slice($matches, $offset, $limit));
+			$exact = array_intersect_key($page, $exact);
+			$wide = array_diff_key($page, $exact);
 		} else {
-			$result['wide'] = array_slice($result['wide'], $offset, $limit);
+			$ids = $batch['id'];
+			$exact = $ids + $batch['exact'];
+			$wide = array_slice(array_diff_key($batch['wide'], $exact), $offset, $limit);
+		}
+		if (array_intersect_key($exact, $ids)) {
+			$searchResult->markExactIdMatch($resultType);
 		}
 
-		if (!$searchResult->hasExactIdMatch($resultType) && $this->cloudIdManager->isValidCloudId($search) && $offset === 0) {
+		if ($offset === 0 && !$hiddenMatch && !$searchResult->hasExactIdMatch($resultType) && $this->cloudIdManager->isValidCloudId($search)) {
 			try {
 				[$remoteUser, $serverUrl] = $this->splitUserRemote($search);
 				$localUser = $this->userManager->get($remoteUser);
-				if ($localUser === null || $search !== $localUser->getCloudId()) {
-					$result['exact'][] = [
+				if (($localUser === null || $search !== $localUser->getCloudId())
+					&& (!$moreCards || !self::hasMarkedAddress($this->contactsManager, $search))) {
+					$exact[] = [
 						'label' => $remoteUser . " ($serverUrl)",
 						'uuid' => $remoteUser,
 						'name' => $remoteUser,
-						'value' => [
-							'shareType' => IShare::TYPE_REMOTE,
-							'shareWith' => $search,
-							'server' => $serverUrl,
-							'isTrustedServer' => $this->trustedServers?->isTrustedServer($serverUrl) ?? false,
-						],
+						'value' => $this->remoteValue($search, $serverUrl, $ocmContacts ? $remoteUser : null),
 					];
 				}
 			} catch (\InvalidArgumentException $e) {
 			}
 		}
 
-		$searchResult->addResultSet($resultType, $result['wide'], $result['exact']);
+		$searchResult->addResultSet($resultType, array_values($wide), array_values($exact));
 
-		return true;
+		return !$ocmContacts || $moreCards || count($matches) > $offset + $limit;
+	}
+
+	private function contactMatches(array $contacts, string $search, int $cardLimit, bool $ocmContacts, bool $allowSelection): array {
+		$result = ['id' => [], 'exact' => [], 'wide' => []];
+		$hiddenMatch = false;
+		$moreCards = !$ocmContacts && count($contacts) >= $cardLimit;
+		$lowerSearch = strtolower($search);
+		$bookCounts = [];
+		foreach ($contacts as $index => $contact) {
+			$book = $contact['addressbook-key'] ?? '';
+			$bookCounts[$book] = ($bookCounts[$book] ?? 0) + 1;
+			if ($ocmContacts && $bookCounts[$book] > $cardLimit) {
+				$moreCards = true;
+				continue;
+			}
+			if (!isset($contact['UID']) || isset($contact['isLocalSystemBook']) || isset($contact['isVirtualAddressbook'])) {
+				continue;
+			}
+			$canSelect = $allowSelection && isset($contact['addressbook-key']);
+			$emails = [];
+			foreach ((array)($contact['EMAIL'] ?? []) as $email) {
+				$email = is_array($email) ? ($email['value'] ?? null) : $email;
+				if (is_string($email) && $email !== '') {
+					$emails[] = $email;
+				}
+			}
+			$name = $contact['FN'] ?? '';
+			$contactMatch = strtolower($name) === $lowerSearch || in_array($lowerSearch, array_map('strtolower', $emails), true);
+			foreach ((array)($contact['CLOUD'] ?? []) as $entry) {
+				$cloudId = is_array($entry) ? ($entry['value'] ?? null) : $entry;
+				if (!is_string($cloudId)) {
+					continue;
+				}
+				$marked = ($entry[IManager::CLOUD_OCM] ?? null) === '1';
+				$idMatch = $marked ? self::matchesAddress($cloudId, $search) : strtolower($cloudId) === $lowerSearch;
+				try {
+					$target = $this->resolveContact($cloudId, $marked, $canSelect);
+				} catch (\InvalidArgumentException) {
+					$hiddenMatch = $hiddenMatch || ($marked && $idMatch);
+					continue;
+				}
+				$remoteUser = $target->getUser();
+				$serverUrl = $this->cloudIdManager->removeProtocolFromUrl($target->getRemote(), true);
+				$serverKey = $ocmContacts ? self::serverKey($target->getRemote()) : $serverUrl;
+				$key = ($ocmContacts ? '' : $index) . "\0" . $remoteUser . "\0" . $serverKey;
+				$bucket = $idMatch ? 'id' : ($contactMatch ? 'exact' : 'wide');
+				if (isset($result[$bucket][$key])) {
+					continue;
+				}
+				$localUser = $this->userManager->get($remoteUser);
+				if ($localUser !== null && $localUser->isEnabled() && $remoteUser !== $this->userId && $cloudId === $localUser->getCloudId()) {
+					$result['wide']['local' . $key] = [
+						'label' => $name,
+						'uuid' => $contact['UID'],
+						'value' => [
+							'shareType' => IShare::TYPE_USER,
+							'shareWith' => $remoteUser,
+						],
+						'shareWithDisplayNameUnique' => $emails[0] ?? $contact['UID'],
+					];
+				}
+				$value = $this->remoteValue($cloudId, $serverUrl, $ocmContacts ? $remoteUser : null);
+				if ($marked && $canSelect) {
+					$value['ocmContact'] = self::ocmContactId($contact['addressbook-key'], $contact['UID'], $cloudId);
+				}
+				$result[$bucket][$key] = [
+					'label' => $name . " ($cloudId)",
+					'uuid' => $contact['UID'],
+					'name' => $name,
+					'type' => $entry['type'] ?? '',
+					'value' => $value,
+				];
+			}
+		}
+
+		return [$result, $moreCards, $hiddenMatch];
+	}
+
+	private static function serverKey(string $server): string {
+		$parts = parse_url(str_contains($server, '://') ? $server : 'https://' . $server);
+		if (!isset($parts['host'])) {
+			return $server;
+		}
+		$parts['host'] = strtolower($parts['host']);
+		if (($parts['scheme'] ?? null) === 'https' && ($parts['port'] ?? null) === 443) {
+			unset($parts['port']);
+		}
+		$parts['path'] = rtrim($parts['path'] ?? '', '/');
+		return serialize($parts);
+	}
+
+	private function remoteValue(string $address, string $server, ?string $user): array {
+		$value = [
+			'shareType' => IShare::TYPE_REMOTE,
+			'shareWith' => $address,
+			'server' => $server,
+			'isTrustedServer' => $this->trustedServers?->isTrustedServer($server) ?? false,
+		];
+		if ($user !== null) {
+			$value['user'] = $user;
+		}
+		return $value;
+	}
+
+	private function resolveContact(string $address, bool $marked, bool $canSelect): ICloudId {
+		if (!$marked) {
+			return $this->cloudIdManager->resolveCloudId($address);
+		}
+		$target = CloudId::fromOcm($address);
+		if (mb_strlen($address) > 255) {
+			throw new \InvalidArgumentException('Share recipient exceeds 255 characters');
+		}
+		if ($this->cloudIdManager instanceof CloudIdManager) {
+			$registered = $this->cloudIdManager->resolveWithRegisteredResolver($address);
+			if ($registered !== null) {
+				return $registered;
+			}
+		}
+		if (!$canSelect && !CloudId::matches($target, $this->cloudIdManager->resolveCloudId($address))) {
+			throw new \InvalidArgumentException('OCM contact selection required');
+		}
+		return $target;
+	}
+
+	private static function matchesAddress(string $address, string $search): bool {
+		$at = strrpos($address, '@');
+		return $at !== false && str_starts_with($search, substr($address, 0, $at + 1))
+			&& strcasecmp(substr($address, $at + 1), substr($search, $at + 1)) === 0;
+	}
+
+	public static function ocmContactId(string $book, string $uid, string $address): string {
+		return 'ocm:' . hash('sha256', json_encode([$book, $uid, $address], JSON_THROW_ON_ERROR));
+	}
+
+	public static function isOcmContact(IManager $contacts, string $selection, string $address): bool {
+		if ($selection === '' || mb_strlen($address) > 255) {
+			return false;
+		}
+		try {
+			CloudId::fromOcm($address);
+		} catch (\InvalidArgumentException) {
+			return false;
+		}
+		return self::hasMarkedAddress($contacts, $address, $selection);
+	}
+
+	private static function hasMarkedAddress(IManager $contacts, string $address, ?string $selection = null): bool {
+		// CardDAV indexes only the first 254 bytes. Compare the complete value on the card.
+		$matches = $contacts->search(mb_strcut($address, 0, 254), ['CLOUD'], [
+			'types' => true,
+			'enumeration' => false,
+			'fullmatch' => false,
+			'strict_search' => $selection !== null,
+		]);
+		foreach ($matches as $contact) {
+			if (!isset($contact['addressbook-key'], $contact['UID']) || isset($contact['isLocalSystemBook']) || isset($contact['isVirtualAddressbook'])) {
+				continue;
+			}
+			if ($selection !== null && self::ocmContactId($contact['addressbook-key'], $contact['UID'], $address) !== $selection) {
+				continue;
+			}
+			foreach ((array)($contact['CLOUD'] ?? []) as $entry) {
+				if (($entry[IManager::CLOUD_OCM] ?? null) === '1'
+					&& ($selection === null ? self::matchesAddress($entry['value'], $address) : $entry['value'] === $address)) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	/**

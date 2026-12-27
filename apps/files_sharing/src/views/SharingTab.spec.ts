@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
+import axios from '@nextcloud/axios'
+import { t } from '@nextcloud/l10n'
 import { ShareType } from '@nextcloud/sharing'
+import { flushPromises, shallowMount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { reactive } from 'vue'
 
@@ -12,9 +15,15 @@ vi.hoisted(() => {
 	window.OC = { ...window.OC, theme: { productName: 'Nextcloud' } }
 })
 
+import SharingInput from '../components/SharingInput.vue'
 import SharingTab from './SharingTab.vue'
-import { openShareCreateDialog } from '../services/SharingDialog.ts'
+import { isSharingDialogAvailable, openShareCreateDialog } from '../services/SharingDialog.ts'
 import { getSharesForNode } from '../services/unifiedShares.ts'
+
+vi.mock('@nextcloud/auth', async (importOriginal) => ({
+	...await importOriginal(),
+	getCurrentUser: () => ({ uid: 'alice' }),
+}))
 
 vi.mock('../services/SharingDialog.ts', () => ({
 	openShareCreateDialog: vi.fn().mockResolvedValue(undefined),
@@ -101,6 +110,42 @@ describe('getUnifiedShares', () => {
 		await SharingTab.methods.getUnifiedShares.call(ctx)
 		expect(ctx.error).toBe('Nope')
 		expect(ctx.loading).toBe(false)
+	})
+})
+
+describe('remote shares', () => {
+	it('distinguishes loaded shares and passes them to both inputs', async () => {
+		vi.stubGlobal('t', t)
+		vi.mocked(isSharingDialogAvailable).mockReturnValue(false)
+		window.OCA.Sharing = { ShareTabSections: { getSections: () => [] } }
+		const share = { share_type: ShareType.Remote, share_with: 'a@issuer.example/realm@cloud.example', share_with_displayname: 'Alice' }
+		const shares = [
+			{ ...share, id: '1', share_with_user: 'a', share_with_server: 'issuer.example/realm@cloud.example' },
+			{ ...share, id: '2', share_with_user: 'a@issuer.example/realm', share_with_server: 'cloud.example' },
+			{ ...share, id: '3', share_with: 'bob@cloud.example', share_with_displayname: 'Bob', share_with_user: 'bob', share_with_server: 'cloud.example' },
+			{ ...share, id: '4', share_with_displayname: 'Carol', share_with_user: 'a@issuer.example/realm', share_with_server: 'cloud.example' },
+		]
+		vi.spyOn(axios, 'get').mockImplementation(async (_, options) => ({
+			data: { ocs: { data: options?.params.shared_with_me ? [] : shares } },
+		}))
+
+		const wrapper = shallowMount(SharingTab, {
+			props: { fileInfo: { id: 1, path: '/', name: 'foo', permissions: 31 } },
+			global: { mocks: { t }, stubs: { SharingList: false, SharingEntry: false } },
+		})
+		await flushPromises()
+
+		expect(wrapper.findAll('.sharing-entry__summary__desc').map((row) => row.text().replace(/\s+/g, ' '))).toEqual([
+			expect.stringContaining('(a on issuer.example/realm@cloud.example)'),
+			expect.stringContaining('(a@issuer.example/realm on cloud.example)'),
+			expect.not.stringContaining('on cloud.example'),
+			expect.stringMatching(/^Carol .*\(a@issuer\.example\/realm on cloud\.example\)/),
+		])
+		expect(wrapper.findAllComponents(SharingInput).map((input) => input.props('shares').length)).toEqual([4, 4])
+
+		wrapper.unmount()
+		vi.mocked(isSharingDialogAvailable).mockReturnValue(true)
+		vi.unstubAllGlobals()
 	})
 })
 

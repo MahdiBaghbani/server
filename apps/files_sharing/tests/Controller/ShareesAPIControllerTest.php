@@ -8,6 +8,7 @@
 
 namespace OCA\Files_Sharing\Tests\Controller;
 
+use OC\Collaboration\Collaborators\RemotePlugin;
 use OCA\FederatedFileSharing\FederatedShareProvider;
 use OCA\Files_Sharing\Controller\ShareesAPIController;
 use OCA\Files_Sharing\Tests\TestCase;
@@ -15,10 +16,15 @@ use OCP\App\IAppManager;
 use OCP\AppFramework\Http\DataResponse;
 use OCP\AppFramework\OCS\OCSBadRequestException;
 use OCP\Collaboration\Collaborators\ISearch;
+use OCP\Federation\ICloudIdManager;
 use OCP\GlobalScale\IConfig as GlobalScaleIConfig;
+use OCP\IAppConfig;
 use OCP\IConfig;
 use OCP\IRequest;
 use OCP\IURLGenerator;
+use OCP\IUserManager;
+use OCP\IUserSession;
+use OCP\Server;
 use OCP\Share\IManager;
 use OCP\Share\IShare;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -65,6 +71,47 @@ class ShareesAPIControllerTest extends TestCase {
 			$this->federatedShareProvider,
 			$this->appManager,
 		);
+	}
+
+	public function testOcmContactPagination(): void {
+		$this->config->method('getAppValue')->willReturn('yes');
+		$this->federatedShareProvider->method('isOutgoingServer2serverShareEnabled')->willReturn(true);
+		$appConfig = $this->createMock(IAppConfig::class);
+		$appConfig->method('getValueBool')->willReturn(true);
+		$contacts = $this->createMock(\OCP\Contacts\IManager::class);
+		$contacts->method('search')->willReturn([[
+			'UID' => 'card', 'addressbook-key' => 'book', 'FN' => 'Alice',
+			'CLOUD' => ['alice@one.example', ['value' => 'alice@id.example/a@two.example', 'X-OCM' => '1']],
+		]]);
+		$this->overwriteService(RemotePlugin::class, new RemotePlugin(
+			$contacts, Server::get(ICloudIdManager::class), $this->config, $this->createMock(IUserManager::class),
+			$this->createMock(IUserSession::class), $appConfig, null,
+		));
+		$controller = new ShareesAPIController(
+			'files_sharing', $this->request, $this->uid, $this->config, $this->createMock(IURLGenerator::class),
+			$this->shareManager, Server::get(ISearch::class), $this->federatedShareProvider, $this->appManager,
+		);
+		$first = $controller->search('Ali', 'file', 1, 1, IShare::TYPE_REMOTE, ocmContacts: true);
+		self::assertStringContainsString('ocmContacts=true', $first->getHeaders()['Link']);
+		$second = $controller->search('Ali', 'file', 2, 1, IShare::TYPE_REMOTE, ocmContacts: true);
+		self::assertCount(1, $second->getData()['remotes']);
+		self::assertSame('two.example', $second->getData()['remotes'][0]['value']['server']);
+		self::assertNotEmpty($second->getData()['remotes'][0]['value']['ocmContact']);
+		self::assertArrayNotHasKey('Link', $second->getHeaders());
+	}
+
+	public function testRecommendationsSkipMarkedRecipients(): void {
+		$this->federatedShareProvider->method('isOutgoingServer2serverShareEnabled')->willReturn(true);
+		$legacy = Server::get(IManager::class)->newShare();
+		$legacy->setShareType(IShare::TYPE_REMOTE)->setSharedWith('alice@issuer.example/a@cloud.example');
+		$marked = clone $legacy;
+		$marked->setAttributes($marked->newAttributes()->setAttribute('federation', 'ocm', true));
+		$marked->setSharedWithDisplayName('Marked');
+		$legacy->setSharedWithDisplayName('Legacy');
+		$this->shareManager->method('getSharesBy')->willReturn([$marked, $legacy], []);
+
+		$result = $this->sharees->findRecommended('file', IShare::TYPE_REMOTE)->getData();
+		self::assertSame(['Legacy' => 1], array_column($result['exact']['remotes'], 'count', 'label'));
 	}
 
 	public static function dataSearch(): array {

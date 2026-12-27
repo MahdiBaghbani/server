@@ -11,6 +11,7 @@ namespace OCA\Files_Sharing\Controller;
 
 use Generator;
 use NCU\AppFramework\Http\Attribute\TokenScope;
+use OC\Collaboration\Collaborators\Search;
 use OC\Collaboration\Collaborators\SearchResult;
 use OCA\FederatedFileSharing\FederatedShareProvider;
 use OCA\Files_Sharing\ResponseDefinitions;
@@ -91,13 +92,14 @@ class ShareesAPIController extends OCSController {
 	 * @param int $perPage Limit amount of search results per page
 	 * @param int|list<int>|null $shareType Limit to specific share types
 	 * @param bool $lookup If a global lookup should be performed too
+	 * @param bool $ocmContacts Whether the client submits the selected OCM contact with the share
 	 * @return DataResponse<Http::STATUS_OK, Files_SharingShareesSearchResult, array{Link?: string}>
 	 * @throws OCSBadRequestException Invalid search parameters
 	 *
 	 * 200: Sharees search result returned
 	 */
 	#[NoAdminRequired]
-	public function search(string $search = '', ?string $itemType = null, int $page = 1, int $perPage = 200, $shareType = null, bool $lookup = false): DataResponse {
+	public function search(string $search = '', ?string $itemType = null, int $page = 1, int $perPage = 200, $shareType = null, bool $lookup = false, bool $ocmContacts = false): DataResponse {
 
 		// only search for string larger than a given threshold
 		$threshold = $this->config->getSystemValueInt('sharing.minSearchStringLength', 0);
@@ -187,7 +189,10 @@ class ShareesAPIController extends OCSController {
 		$this->result['lookupEnabled'] = Server::get(GlobalScaleIConfig::class)->isGlobalScaleEnabled();
 		// TODO: Reconsider using lookup server for non-global-scale federation
 
-		[$result, $hasMoreResults] = $this->collaboratorSearch->filteredSearch($search, $shareTypes, $this->result['lookupEnabled'], $itemType, null, $this->limit, $this->offset);
+		$args = [$search, $shareTypes, $this->result['lookupEnabled'], $itemType, null, $this->limit, $this->offset];
+		[$result, $hasMoreResults] = $ocmContacts && $this->collaboratorSearch instanceof Search
+			? $this->collaboratorSearch->filteredSearch(...$args, ocmContacts: true)
+			: $this->collaboratorSearch->filteredSearch(...$args);
 
 		// extra treatment for 'exact' subarray, with a single merge expected keys might be lost
 		if (isset($result['exact'])) {
@@ -203,6 +208,7 @@ class ShareesAPIController extends OCSController {
 				'itemType' => $itemType,
 				'shareType' => $shareTypes,
 				'perPage' => $perPage,
+				'ocmContacts' => $ocmContacts ? 'true' : null,
 			]);
 		}
 
@@ -228,6 +234,9 @@ class ShareesAPIController extends OCSController {
 			$offset
 		))) {
 			foreach ($page as $share) {
+				if ($shareType === IShare::TYPE_REMOTE && $share->getAttributes()?->getAttribute('federation', 'ocm') === true) {
+					continue;
+				}
 				yield [$share->getSharedWith(), $share->getSharedWithDisplayName() ?? $share->getSharedWith()];
 			}
 

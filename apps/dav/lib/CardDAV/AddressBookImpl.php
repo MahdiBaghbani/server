@@ -9,6 +9,7 @@
 namespace OCA\DAV\CardDAV;
 
 use OCP\Constants;
+use OCP\Contacts\IManager;
 use OCP\IAddressBookEnabled;
 use OCP\IAddressBookWritable;
 use OCP\ICreateContactFromString;
@@ -275,10 +276,14 @@ class AddressBookImpl implements ICreateContactFromString, IAddressBookEnabled, 
 
 				$type = $this->getTypeFromProperty($property);
 				if ($withTypes) {
-					$result[$property->name][] = [
+					$entry = [
 						'type' => $type,
-						'value' => $property->getValue()
+						'value' => $property->getValue(),
 					];
+					if ($property->name === 'CLOUD' && ($property->parameters()[IManager::CLOUD_OCM] ?? null)?->getValue() === '1') {
+						$entry[IManager::CLOUD_OCM] = '1';
+					}
+					$result[$property->name][] = $entry;
 				} else {
 					$result[$property->name][] = $property->getValue();
 				}

@@ -12,11 +12,14 @@ namespace OCA\Files_Sharing\Controller;
 use Exception;
 use NCU\AppFramework\Http\Attribute\TokenScope;
 use OC\AppFramework\QueryException;
+use OC\Collaboration\Collaborators\RemotePlugin;
 use OC\Core\AppInfo\ConfigLexicon;
+use OC\Federation\CloudId;
 use OC\Files\FileInfo;
 use OC\Files\Storage\Wrapper\Wrapper;
 use OCA\Circles\Api\v1\Circles;
 use OCA\Deck\Sharing\ShareAPIHelper;
+use OCA\FederatedFileSharing\AddressHandler;
 use OCA\Federation\TrustedServers;
 use OCA\Files\TokenScopes as FilesTokenScopes;
 use OCA\Files_Sharing\Exceptions\SharingRightsException;
@@ -38,6 +41,7 @@ use OCP\AppFramework\OCS\OCSForbiddenException;
 use OCP\AppFramework\OCS\OCSNotFoundException;
 use OCP\AppFramework\OCSController;
 use OCP\Constants;
+use OCP\Federation\ICloudIdManager;
 use OCP\Files\File;
 use OCP\Files\Folder;
 use OCP\Files\InvalidPathException;
@@ -233,30 +237,8 @@ class ShareAPIController extends OCSController {
 		$result['item_mtime'] = $node->getMTime();
 		$result['original_displayname'] = $isOwnShare ? null : $this->originalDisplayName($node);
 
-		if ($this->trustedServers !== null && in_array($share->getShareType(), [IShare::TYPE_REMOTE, IShare::TYPE_REMOTE_GROUP], true)) {
-			$result['is_trusted_server'] = false;
-			$sharedWith = $share->getSharedWith();
-			$remoteIdentifier = is_string($sharedWith) ? strrchr($sharedWith, '@') : false;
-			if ($remoteIdentifier !== false) {
-				$remote = substr($remoteIdentifier, 1);
-
-				if (isset($this->trustedServerCache[$remote])) {
-					$result['is_trusted_server'] = $this->trustedServerCache[$remote];
-				} else {
-					try {
-						$isTrusted = $this->trustedServers->isTrustedServer($remote);
-						$this->trustedServerCache[$remote] = $isTrusted;
-						$result['is_trusted_server'] = $isTrusted;
-					} catch (\Exception $e) {
-						// Server not found or other issue, we consider it not trusted
-						$this->trustedServerCache[$remote] = false;
-						$this->logger->error(
-							'Error checking if remote server is trusted (treating as untrusted): ' . $e->getMessage(),
-							['exception' => $e]
-						);
-					}
-				}
-			}
+		if ($share->getShareType() === IShare::TYPE_REMOTE || ($this->trustedServers !== null && $share->getShareType() === IShare::TYPE_REMOTE_GROUP)) {
+			$result += $this->formatRemoteRecipient($share);
 		}
 
 		$expiration = $share->getExpirationDate();
@@ -308,7 +290,7 @@ class ShareAPIController extends OCSController {
 			$result['url'] = $url;
 		} elseif ($share->getShareType() === IShare::TYPE_REMOTE) {
 			$result['share_with'] = $share->getSharedWith();
-			$result['share_with_displayname'] = $this->getCachedFederatedDisplayName($share->getSharedWith());
+			$result['share_with_displayname'] = $this->getCachedFederatedDisplayName($share);
 			$result['token'] = $token;
 		} elseif ($share->getShareType() === IShare::TYPE_REMOTE_GROUP) {
 			$result['share_with'] = $share->getSharedWith();
@@ -371,6 +353,40 @@ class ShareAPIController extends OCSController {
 			$result['attributes'] = (string)\json_encode($attributes->toArray());
 		}
 
+		return $result;
+	}
+
+	/** @return array{share_with_user?: string, share_with_server?: string, is_trusted_server?: bool} */
+	private function formatRemoteRecipient(IShare $share): array {
+		$result = $this->trustedServers !== null ? ['is_trusted_server' => false] : [];
+		$manager = Server::get(ICloudIdManager::class);
+		$address = $share->getSharedWith() ?? '';
+		$isUser = $share->getShareType() === IShare::TYPE_REMOTE;
+		try {
+			$recipient = $isUser && $share->getAttributes()?->getAttribute('federation', 'ocm') === true
+				? AddressHandler::resolveOcm($manager, $address)
+				: $manager->resolveCloudId($address);
+		} catch (\InvalidArgumentException) {
+			return $result;
+		}
+
+		$remote = $manager->removeProtocolFromUrl($recipient->getRemote(), true);
+		if ($isUser) {
+			$result['share_with_user'] = $recipient->getUser();
+			$result['share_with_server'] = $remote;
+		}
+		if ($this->trustedServers !== null) {
+			try {
+				$this->trustedServerCache[$remote] ??= $this->trustedServers->isTrustedServer($remote);
+			} catch (\Exception $e) {
+				$this->trustedServerCache[$remote] = false;
+				$this->logger->error(
+					'Error checking if remote server is trusted (treating as untrusted): ' . $e->getMessage(),
+					['exception' => $e]
+				);
+			}
+			$result['is_trusted_server'] = $this->trustedServerCache[$remote];
+		}
 		return $result;
 	}
 
@@ -489,12 +505,26 @@ class ShareAPIController extends OCSController {
 	 * retrieve displayName from cache if available (should be used on federated shares)
 	 * if not available in cache/lus, try for get from address-book, else returns empty string.
 	 *
-	 * @param string $userId
 	 * @param bool $cacheOnly if true will not reach the lus but will only get data from cache
 	 *
 	 * @return string
 	 */
-	private function getCachedFederatedDisplayName(string $userId, bool $cacheOnly = true): string {
+	private function getCachedFederatedDisplayName(IShare $share, bool $cacheOnly = true): string {
+		$userId = $share->getSharedWith() ?? '';
+		// Text-only name lookups cannot distinguish two interpretations of the same address.
+		if (substr_count($userId, '@') > 1) {
+			$manager = Server::get(ICloudIdManager::class);
+			try {
+				$legacy = $manager->resolveCloudId($userId);
+				$ocm = AddressHandler::resolveOcm($manager, $userId);
+				if (!CloudId::matches($legacy, $ocm)) {
+					$recipient = $share->getAttributes()?->getAttribute('federation', 'ocm') === true ? $ocm : $legacy;
+					return $recipient->getUser() . ' (' . $manager->removeProtocolFromUrl($recipient->getRemote(), true) . ')';
+				}
+			} catch (\InvalidArgumentException) {
+			}
+		}
+
 		$details = $this->retrieveFederatedDisplayName([$userId], $cacheOnly);
 		if (array_key_exists($userId, $details)) {
 			return $details[$userId];
@@ -606,6 +636,7 @@ class ShareAPIController extends OCSController {
 	 * @param string $label Label for the share (only used in link and email)
 	 * @param string|null $attributes Additional attributes for the share
 	 * @param 'false'|'true'|null $sendMail Send a mail to the recipient
+	 * @param ?string $ocmContact Identifier of the selected OCM contact address
 	 *
 	 * @return DataResponse<Http::STATUS_OK, Files_SharingShare, array{}>
 	 * @throws OCSBadRequestException Unknown share type
@@ -632,6 +663,7 @@ class ShareAPIController extends OCSController {
 		string $label = '',
 		?string $attributes = null,
 		?string $sendMail = null,
+		?string $ocmContact = null,
 	): DataResponse {
 		assert($this->userId !== null);
 
@@ -698,6 +730,16 @@ class ShareAPIController extends OCSController {
 
 		if ($attributes !== null) {
 			$share = $this->setShareAttributes($share, $attributes);
+		}
+
+		if ($ocmContact !== null) {
+			if ($shareType !== IShare::TYPE_REMOTE || $shareWith === null
+				|| !$this->appConfig->getValueBool('core', ConfigLexicon::OCM_IDENTITY_WRITES)
+				|| !RemotePlugin::isOcmContact(Server::get(\OCP\Contacts\IManager::class), $ocmContact, $shareWith)) {
+				throw new OCSBadRequestException($this->l->t('Invalid Federated Cloud ID'));
+			}
+			$shareAttributes = $share->getAttributes() ?? $share->newAttributes();
+			$share->setAttributes($shareAttributes->setAttribute('federation', 'ocm', true));
 		}
 
 		// Expire date checks
@@ -791,7 +833,7 @@ class ShareAPIController extends OCSController {
 
 			$share->setSharedWith($shareWith);
 			$share->setPermissions($permissions);
-			$share->setSharedWithDisplayName($this->getCachedFederatedDisplayName($shareWith, false));
+			$share->setSharedWithDisplayName($this->getCachedFederatedDisplayName($share, false));
 		} elseif ($shareType === IShare::TYPE_REMOTE_GROUP) {
 			if ($shareWith === null) {
 				throw new OCSNotFoundException($this->l->t('Please specify a valid federated group ID'));
@@ -2049,12 +2091,16 @@ class ShareAPIController extends OCSController {
 	 * @return IShare modified share
 	 */
 	private function setShareAttributes(IShare $share, ?string $attributesString) {
+		$routingKeys = ['ocm', 'ocmInitiator', 'ocmOwner'];
 		$newShareAttributes = null;
 		if ($attributesString !== null) {
 			$newShareAttributes = $this->shareManager->newShare()->newAttributes();
 			$formattedShareAttributes = \json_decode($attributesString, true);
 			if (is_array($formattedShareAttributes)) {
 				foreach ($formattedShareAttributes as $formattedAttr) {
+					if ($formattedAttr['scope'] === 'federation' && in_array($formattedAttr['key'], $routingKeys, true)) {
+						continue;
+					}
 					$newShareAttributes->setAttribute(
 						$formattedAttr['scope'],
 						$formattedAttr['key'],
@@ -2063,6 +2109,12 @@ class ShareAPIController extends OCSController {
 				}
 			} else {
 				throw new OCSBadRequestException($this->l->t('Invalid share attributes provided: "%s"', [$attributesString]));
+			}
+			foreach ($routingKeys as $key) {
+				$value = $share->getAttributes()?->getAttribute('federation', $key);
+				if ($value !== null) {
+					$newShareAttributes->setAttribute('federation', $key, $value);
+				}
 			}
 		}
 		$share->setAttributes($newShareAttributes);

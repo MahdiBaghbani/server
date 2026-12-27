@@ -28,6 +28,12 @@ namespace OCP\Contacts;
  */
 interface IManager {
 	/**
+	 * A typed CLOUD value with this parameter set to '1' is an OCM address.
+	 * @since 36.0.0
+	 */
+	public const CLOUD_OCM = 'X-OCM';
+
+	/**
 	 * This function is used to search and find contacts within the users address books.
 	 * In case $pattern is empty all contacts will be returned.
 	 *
