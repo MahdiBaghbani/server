@@ -25,6 +25,7 @@ use OCP\Federation\ICloudIdManager;
 use OCP\Files\File;
 use OCP\Files\IRootFolder;
 use OCP\Files\Storage\IStorage;
+use OCP\IAppConfig;
 use OCP\ICacheFactory;
 use OCP\IConfig;
 use OCP\IDBConnection;
@@ -105,6 +106,7 @@ class FederatedShareProviderTest extends \Test\TestCase {
 			$this->cloudFederationProviderManager,
 			$this->logger,
 			Server::get(ITimeFactory::class),
+			$this->createMock(IAppConfig::class),
 		);
 
 		$this->shareManager = Server::get(IManager::class);
@@ -476,6 +478,7 @@ class FederatedShareProviderTest extends \Test\TestCase {
 					$this->cloudFederationProviderManager,
 					$this->logger,
 					Server::get(ITimeFactory::class),
+					$this->createMock(IAppConfig::class),
 				]
 			)
 			->onlyMethods(['sendPermissionUpdate'])

@@ -8,6 +8,8 @@
 
 namespace OCA\FederatedFileSharing;
 
+use OC\Federation\CloudId;
+use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
 use OCP\HintException;
 use OCP\IL10N;
@@ -46,6 +48,15 @@ class AddressHandler {
 		} catch (\InvalidArgumentException $e) {
 			$hint = $this->l->t('Invalid Federated Cloud ID');
 			throw new HintException('Invalid Federated Cloud ID', $hint, 0, $e);
+		}
+	}
+
+	public function requiresOcmParser(ICloudId $identity): bool {
+		try {
+			$legacy = $this->cloudIdManager->resolveCloudId($identity->getId());
+			return !CloudId::matches($identity, $legacy);
+		} catch (\InvalidArgumentException) {
+			return true;
 		}
 	}
 

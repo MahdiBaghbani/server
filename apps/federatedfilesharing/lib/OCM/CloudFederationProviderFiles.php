@@ -8,6 +8,9 @@
 namespace OCA\FederatedFileSharing\OCM;
 
 use OC\AppFramework\Http;
+use OC\Federation\CloudFederationShare;
+use OC\Federation\CloudId;
+use OC\Federation\CloudIdManager;
 use OC\OCM\OCMSignatoryManager;
 use OC\OCM\Rfc9421SignatoryManager;
 use OCA\FederatedFileSharing\AddressHandler;
@@ -28,6 +31,7 @@ use OCP\Federation\Exceptions\ProviderCouldNotAddShareException;
 use OCP\Federation\ICloudFederationFactory;
 use OCP\Federation\ICloudFederationProviderManager;
 use OCP\Federation\ICloudFederationShare;
+use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
 use OCP\Federation\ISignedCloudFederationProvider;
 use OCP\Files\Folder;
@@ -109,7 +113,23 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider {
 			throw new ProviderCouldNotAddShareException('Unsupported protocol for data exchange.', '', Http::STATUS_NOT_IMPLEMENTED);
 		}
 
-		[, $remote] = $this->addressHandler->splitUserRemote($share->getOwner());
+		$identities = $share instanceof CloudFederationShare ? $share->getIncomingIdentities() : null;
+		if ($identities !== null) {
+			[$identity, $sender] = $identities;
+			if (mb_strlen($identity->getUser()) > 255) {
+				throw new ProviderCouldNotAddShareException('Share owner is too long');
+			}
+			if (!$this->appConfig->getValueBool('core', 'ocm_identity_writes')
+				&& ($this->addressHandler->requiresOcmParser($identity)
+					|| ($sender !== $identity && $this->addressHandler->requiresOcmParser($sender)))) {
+				throw new ProviderCouldNotAddShareException('Share identity requires compatible OCM readers');
+			}
+			$owner = $identity->getUser();
+			$remote = $identity->getRemote();
+		} else {
+			[, $remote] = $this->addressHandler->splitUserRemote($share->getOwner());
+			$owner = $share->getOwnerDisplayName() ?: $share->getOwner();
+		}
 
 		// for backward compatibility make sure that the remote url stored in the
 		// database ends with a trailing slash
@@ -119,7 +139,6 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider {
 
 		$token = $share->getShareSecret();
 		$name = $share->getResourceName();
-		$owner = $share->getOwnerDisplayName() ?: $share->getOwner();
 		$shareWith = $share->getShareWith();
 		$remoteId = $share->getProviderId();
 		$sharedByFederatedId = $share->getSharedBy();
@@ -158,7 +177,8 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider {
 			$sharedByFederatedId = $ownerFederatedId;
 		}
 
-		if ($remote && $token && $name && $owner && $remoteId && $shareWith) {
+		$hasUsers = $identities === null ? ($owner && $shareWith) : ($owner !== '' && $shareWith !== '');
+		if ($remote && $token && $name && $remoteId && $hasUsers) {
 			if (!$this->filenameValidator->isFilenameValid($name)) {
 				throw new ProviderCouldNotAddShareException('The mountpoint name contains invalid characters.', '', Http::STATUS_BAD_REQUEST);
 			}
@@ -218,15 +238,22 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider {
 				]);
 
 				if ($shareType === IShare::TYPE_USER) {
+					$users = [];
+					$parameters = [$ownerFederatedId, trim($name, '/'), $ownerDisplayName];
+					if (isset($identity, $sender)) {
+						$users['owner'] = $this->remoteUser($identity, $ownerDisplayName ?: $share->getOwnerDisplayName());
+						$users['sender'] = $this->remoteUser($sender, $share->getSharedByDisplayName());
+						$parameters[] = $users['owner'];
+					}
 					$event = $this->activityManager->generateEvent();
 					$event->setApp('files_sharing')
 						->setType('remote_share')
-						->setSubject(RemoteShares::SUBJECT_REMOTE_SHARE_RECEIVED, [$ownerFederatedId, trim($name, '/'), $ownerDisplayName])
+						->setSubject(RemoteShares::SUBJECT_REMOTE_SHARE_RECEIVED, $parameters)
 						->setAffectedUser($shareWith)
 						->setLink($link)
 						->setObject('remote_share', (string)$externalShare->getId(), $name);
 					$this->activityManager->publish($event);
-					$this->notifyAboutNewShare($shareWith, (string)$externalShare->getId(), $ownerFederatedId, $sharedByFederatedId, $name, $ownerDisplayName);
+					$this->notifyAboutNewShare($shareWith, (string)$externalShare->getId(), $ownerFederatedId, $sharedByFederatedId, $name, $ownerDisplayName, $users);
 
 					// If auto-accept is enabled, accept the share
 					if ($autoAccept) {
@@ -286,13 +313,21 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider {
 		return $shareType === 'group' ? IShare::TYPE_GROUP : IShare::TYPE_USER;
 	}
 
-	private function notifyAboutNewShare(string $shareWith, string $shareId, $ownerFederatedId, $sharedByFederatedId, string $name, string $displayName): void {
+	private function remoteUser(ICloudId $id, string $name): array {
+		return ['type' => 'user', 'id' => $id->getUser(), 'name' => $name ?: $id->getId(), 'server' => $id->getRemote()];
+	}
+
+	private function notifyAboutNewShare(string $shareWith, string $shareId, $ownerFederatedId, $sharedByFederatedId, string $name, string $displayName, array $users = []): void {
+		$parameters = [$ownerFederatedId, $sharedByFederatedId, trim($name, '/'), $displayName];
+		if ($users) {
+			$parameters[] = $users;
+		}
 		$notification = $this->notificationManager->createNotification();
 		$notification->setApp('files_sharing')
 			->setUser($shareWith)
 			->setDateTime(new \DateTime())
 			->setObject('remote_share', $shareId)
-			->setSubject('remote_share', [$ownerFederatedId, $sharedByFederatedId, trim($name, '/'), $displayName]);
+			->setSubject('remote_share', $parameters);
 
 		$declineAction = $notification->createAction();
 		$declineAction->setLabel('decline')
@@ -494,9 +529,7 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider {
 		$share = $this->externalShareMapper->getShareByRemoteIdAndToken($id, $token);
 
 		if ($token && $id && $share !== null) {
-			$remote = $this->cleanupRemote($share->getRemote());
-
-			$owner = $this->cloudIdManager->getCloudId($share->getOwner(), $remote);
+			$owner = $this->cloudIdManager->getCloudId($share->getOwner(), $share->getRemote());
 			$mountpoint = $share->getMountpoint();
 			$user = $share->getUser();
 
@@ -519,7 +552,7 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider {
 				$event = $this->activityManager->generateEvent();
 				$event->setApp('files_sharing')
 					->setType('remote_share')
-					->setSubject(RemoteShares::SUBJECT_REMOTE_SHARE_UNSHARED, [$owner->getId(), $path, $ownerDisplayName])
+					->setSubject(RemoteShares::SUBJECT_REMOTE_SHARE_UNSHARED, [$owner->getId(), $path, $ownerDisplayName, $this->remoteUser($owner, $ownerDisplayName)])
 					->setAffectedUser($user)
 					->setObject('remote_share', $share->getId(), $path);
 				$this->activityManager->publish($event);
@@ -527,12 +560,6 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider {
 		}
 
 		return [];
-	}
-
-	private function cleanupRemote(string $remote): string {
-		$remote = substr($remote, strpos($remote, '://') + 3);
-
-		return rtrim($remote, '/');
 	}
 
 	/**
@@ -722,16 +749,26 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider {
 				return '';
 			}
 
-			return $share->getUser() . '@' . $share->getRemote();
+			$recipient = $share->getUser();
+			$remote = $share->getRemote();
+			$identity = $recipient . '@' . $remote;
+			if ($this->cloudIdManager instanceof CloudIdManager
+				&& $this->cloudIdManager->resolveWithRegisteredResolver($identity) === null
+				&& $this->addressHandler->requiresOcmParser(new CloudId($identity, $recipient, rtrim($remote, '/')))) {
+				return 'ocm@' . $remote;
+			}
+			return $identity;
 		}
 
 		// if uid_owner is a local account, the request comes from the recipient
 		// if not, request comes from the instance that owns the share and recipient is the re-sharer
 		if ($this->userManager->get($share->getShareOwner()) !== null) {
 			return $share->getSharedWith();
-		} else {
-			return $share->getShareOwner();
 		}
+		if ($share->getAttributes()?->getAttribute('federation', 'ocmOwner') === true) {
+			return 'ocm@' . CloudId::fromOcm($share->getShareOwner())->getRemote();
+		}
+		return $share->getShareOwner();
 	}
 
 	/**

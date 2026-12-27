@@ -9,6 +9,7 @@
 namespace OCA\FederatedFileSharing;
 
 use DateTimeImmutable;
+use OC\Federation\CloudId;
 use OC\Share20\Exception\InvalidShare;
 use OC\Share20\Share;
 use OCA\Files_Sharing\External\Storage as ExternalStorage;
@@ -22,6 +23,7 @@ use OCP\Files\IRootFolder;
 use OCP\Files\Node;
 use OCP\Files\NotFoundException;
 use OCP\HintException;
+use OCP\IAppConfig;
 use OCP\IConfig;
 use OCP\IDBConnection;
 use OCP\IL10N;
@@ -65,6 +67,7 @@ class FederatedShareProvider implements IShareProvider, IShareProviderSupportsAl
 		private ICloudFederationProviderManager $cloudFederationProviderManager,
 		private LoggerInterface $logger,
 		private ITimeFactory $timeFactory,
+		private IAppConfig $appConfig,
 	) {
 	}
 
@@ -140,6 +143,20 @@ class FederatedShareProvider implements IShareProvider, IShareProviderSupportsAl
 
 		if ($remoteShare) {
 			$ownerCloudId = $this->cloudIdManager->getCloudId($remoteShare['owner'], $remoteShare['remote']);
+			$ocmOwner = $shareType === IShare::TYPE_REMOTE && $this->addressHandler->requiresOcmParser($ownerCloudId);
+			if ($ocmOwner) {
+				if (!$this->appConfig->getValueBool('core', 'ocm_identity_writes')) {
+					throw new GenericShareException('Share owner requires compatible OCM readers');
+				}
+				try {
+					$parsed = CloudId::fromOcm($ownerCloudId->getId());
+				} catch (\InvalidArgumentException $e) {
+					throw new GenericShareException('Cannot preserve the remote share owner', previous: $e);
+				}
+				if (!CloudId::matches($ownerCloudId, $parsed)) {
+					throw new GenericShareException('Cannot preserve the remote share owner');
+				}
+			}
 			$token = $share->getToken();
 			if ($token === null || $token === '') {
 				$token = $this->tokenHandler->generateToken();
@@ -154,7 +171,8 @@ class FederatedShareProvider implements IShareProvider, IShareProviderSupportsAl
 				$token,
 				$shareType,
 				$expirationDate,
-				DateTimeImmutable::createFromInterface($share->getShareTime() ?? $this->timeFactory->now())
+				DateTimeImmutable::createFromInterface($share->getShareTime() ?? $this->timeFactory->now()),
+				$ocmOwner,
 			);
 			try {
 				[$token, $remoteId] = $this->notifications->requestReShare(
@@ -290,7 +308,7 @@ class FederatedShareProvider implements IShareProvider, IShareProviderSupportsAl
 		$result = $qResult->fetchAllAssociative();
 		$qResult->closeCursor();
 
-		if (isset($result[0]) && (int)$result[0]['remote_id'] > 0) {
+		if (isset($result[0]['remote_id']) && !in_array((string)$result[0]['remote_id'], ['', '0', '-1'], true)) {
 			return $result[0];
 		}
 
@@ -310,7 +328,10 @@ class FederatedShareProvider implements IShareProvider, IShareProviderSupportsAl
 	 * @param int $shareType
 	 * @param \DateTime $expirationDate
 	 */
-	private function addShareToDB($itemSource, $itemType, $shareWith, $sharedBy, $uidOwner, $permissions, $token, $shareType, $expirationDate, DateTimeImmutable $shareTime): string {
+	private function addShareToDB($itemSource, $itemType, $shareWith, $sharedBy, $uidOwner, $permissions, $token, $shareType, $expirationDate, DateTimeImmutable $shareTime, bool $ocmOwner = false): string {
+		if ($shareType === IShare::TYPE_REMOTE && (mb_strlen($uidOwner) > 64 || mb_strlen($sharedBy) > 64)) {
+			throw new GenericShareException('Share owner or initiator exceeds 64 characters');
+		}
 		$qb = $this->dbConnection->getQueryBuilder();
 		$qb->insert('share')
 			->setValue('share_type', $qb->createNamedParameter($shareType))
@@ -330,6 +351,9 @@ class FederatedShareProvider implements IShareProvider, IShareProviderSupportsAl
 		 * Can be removed once we get rid of ajax/share.php
 		 */
 		$qb->setValue('file_target', $qb->createNamedParameter(''));
+		if ($ocmOwner) {
+			$qb->setValue('attributes', $qb->createNamedParameter(json_encode([['federation', 'ocmOwner', true]])));
+		}
 
 		$qb->executeStatement();
 		return (string)$qb->getLastInsertId();
@@ -382,14 +406,25 @@ class FederatedShareProvider implements IShareProvider, IShareProviderSupportsAl
 	 * @throws HintException
 	 */
 	protected function sendPermissionUpdate(IShare $share): void {
-		$remoteId = $this->getRemoteId($share);
-		// if the local user is the owner we send the permission change to the initiator
-		if ($this->userManager->userExists($share->getShareOwner())) {
-			[, $remote] = $this->addressHandler->splitUserRemote($share->getSharedBy());
-		} else { // ... if not we send the permission change to the owner
-			[, $remote] = $this->addressHandler->splitUserRemote($share->getShareOwner());
-		}
+		[$remote, $remoteId] = $this->getReshareTarget($share, $this->userManager->userExists($share->getShareOwner()));
 		$this->notifications->sendPermissionChange($remote, $remoteId, $share->getToken(), $share->getPermissions());
+	}
+
+	private function hasOcmOwner(array $data): bool {
+		$attributes = json_decode($data['attributes'] ?? '[]', true);
+		return is_array($attributes) && in_array(['federation', 'ocmOwner', true], $attributes, true);
+	}
+
+	/** @return array{string, string} */
+	private function getReshareTarget(IShare $share, bool $localOwner): array {
+		$data = $this->getReshare($share);
+		$id = $localOwner ? $share->getSharedBy() : $share->getShareOwner();
+		if (!$localOwner && $this->hasOcmOwner($data)) {
+			$remote = CloudId::fromOcm($id)->getRemote();
+		} else {
+			[, $remote] = $this->addressHandler->splitUserRemote($id);
+		}
+		return [$remote, (string)$data['remote_id']];
 	}
 
 	/**
@@ -424,9 +459,14 @@ class FederatedShareProvider implements IShareProvider, IShareProviderSupportsAl
 	 * @throws ShareNotFound
 	 */
 	public function getRemoteId(IShare $share): string {
+		return (string)$this->getReshare($share)['remote_id'];
+	}
+
+	private function getReshare(IShare $share): array {
 		$query = $this->dbConnection->getQueryBuilder();
-		$query->select('remote_id')->from('federated_reshares')
-			->where($query->expr()->eq('share_id', $query->createNamedParameter((int)$share->getId())));
+		$query->select('r.remote_id', 's.attributes')->from('federated_reshares', 'r')
+			->innerJoin('r', 'share', 's', $query->expr()->eq('r.share_id', 's.id'))
+			->where($query->expr()->eq('r.share_id', $query->createNamedParameter((int)$share->getId())));
 		$result = $query->executeQuery();
 		$data = $result->fetchAssociative();
 		$result->closeCursor();
@@ -435,7 +475,7 @@ class FederatedShareProvider implements IShareProvider, IShareProviderSupportsAl
 			throw new ShareNotFound();
 		}
 
-		return (string)$data['remote_id'];
+		return $data;
 	}
 
 	/**
@@ -507,12 +547,7 @@ class FederatedShareProvider implements IShareProvider, IShareProviderSupportsAl
 	protected function revokeShare($share, $isOwner) {
 		// also send a unShare request to the initiator, if this is a different user than the owner
 		if ($this->shouldNotifyRemote($share)) {
-			if ($isOwner) {
-				[, $remote] = $this->addressHandler->splitUserRemote($share->getSharedBy());
-			} else {
-				[, $remote] = $this->addressHandler->splitUserRemote($share->getShareOwner());
-			}
-			$remoteId = $this->getRemoteId($share);
+			[$remote, $remoteId] = $this->getReshareTarget($share, $isOwner);
 			$this->notifications->sendRevokeShare($remote, $remoteId, $share->getToken());
 		}
 	}
@@ -847,6 +882,9 @@ class FederatedShareProvider implements IShareProvider, IShareProviderSupportsAl
 		$share->setNodeType($data['item_type']);
 
 		$share->setProviderId($this->identifier());
+		if ($this->hasOcmOwner($data)) {
+			$share->setAttributes($share->newAttributes()->setAttribute('federation', 'ocmOwner', true));
+		}
 
 		if ($data['expiration'] !== null) {
 			$expiration = \DateTime::createFromFormat('Y-m-d H:i:s', $data['expiration']);

@@ -67,6 +67,15 @@ class CloudIdManager implements ICloudIdManager {
 		}
 	}
 
+	public function resolveWithRegisteredResolver(string $cloudId): ?ICloudId {
+		foreach ($this->cloudIdResolvers as $resolver) {
+			if ($resolver->isValidCloudId($cloudId)) {
+				return $resolver->resolveCloudId($cloudId);
+			}
+		}
+		return null;
+	}
+
 	/**
 	 * @param string $cloudId
 	 * @return ICloudId
@@ -76,10 +85,9 @@ class CloudIdManager implements ICloudIdManager {
 	public function resolveCloudId(string $cloudId): ICloudId {
 		// TODO magic here to get the url and user instead of just splitting on @
 
-		foreach ($this->cloudIdResolvers as $resolver) {
-			if ($resolver->isValidCloudId($cloudId)) {
-				return $resolver->resolveCloudId($cloudId);
-			}
+		$resolved = $this->resolveWithRegisteredResolver($cloudId);
+		if ($resolved !== null) {
+			return $resolved;
 		}
 
 		if (!$this->isValidCloudId($cloudId)) {

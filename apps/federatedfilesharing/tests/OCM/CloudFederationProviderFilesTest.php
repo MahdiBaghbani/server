@@ -9,21 +9,30 @@ declare(strict_types=1);
 
 namespace OCA\FederatedFileSharing\Tests\OCM;
 
+use OC\Federation\CloudFederationFactory;
+use OC\OCM\OCMDiscoveryService;
 use OC\OCM\OCMSignatoryManager;
+use OCA\CloudFederationAPI\Config;
+use OCA\CloudFederationAPI\Controller\RequestHandlerController;
 use OCA\FederatedFileSharing\AddressHandler;
 use OCA\FederatedFileSharing\FederatedShareProvider;
+use OCA\FederatedFileSharing\Notifier;
 use OCA\FederatedFileSharing\OCM\CloudFederationProviderFiles;
 use OCA\Federation\TrustedServers;
+use OCA\Files_Sharing\Activity\Providers\RemoteShares;
+use OCA\Files_Sharing\External\ExternalShare;
 use OCA\Files_Sharing\External\ExternalShareMapper;
 use OCA\Files_Sharing\External\Manager;
 use OCP\Activity\IEvent;
 use OCP\Activity\IManager as IActivityManager;
 use OCP\App\IAppManager;
+use OCP\EventDispatcher\IEventDispatcher;
 use OCP\Federation\Exceptions\ProviderCouldNotAddShareException;
 use OCP\Federation\ICloudFederationFactory;
 use OCP\Federation\ICloudFederationProviderManager;
 use OCP\Federation\ICloudFederationShare;
 use OCP\Federation\ICloudIdManager;
+use OCP\Federation\ICloudIdResolver;
 use OCP\Files\File;
 use OCP\Files\Folder;
 use OCP\Files\IFilenameValidator;
@@ -35,9 +44,12 @@ use OCP\Http\Client\IClient;
 use OCP\Http\Client\IClientService;
 use OCP\Http\Client\IResponse;
 use OCP\IAppConfig;
+use OCP\ICacheFactory;
 use OCP\IConfig;
 use OCP\IGroup;
 use OCP\IGroupManager;
+use OCP\IL10N;
+use OCP\IRequest;
 use OCP\IURLGenerator;
 use OCP\IUser;
 use OCP\IUserManager;
@@ -45,7 +57,13 @@ use OCP\Notification\IManager as INotificationManager;
 use OCP\OCM\IOCMDiscoveryService;
 use OCP\OCM\IOCMProvider;
 use OCP\OCM\OCMCapabilities;
+use OCP\Security\Signature\Exceptions\SignatoryNotFoundException;
+use OCP\Security\Signature\Exceptions\SignatureException;
+use OCP\Security\Signature\Exceptions\SignatureNotFoundException;
+use OCP\Security\Signature\IIncomingSignedRequest;
 use OCP\Security\Signature\ISignatureManager;
+use OCP\Security\Signature\Model\Signatory;
+use OCP\Server;
 use OCP\Share\Exceptions\ShareNotFound;
 use OCP\Share\IManager;
 use OCP\Share\IProviderFactory;
@@ -66,7 +84,7 @@ class CloudFederationProviderFilesTest extends TestCase {
 	private AddressHandler&MockObject $addressHandler;
 	private IUserManager&MockObject $userManager;
 	private IManager&MockObject $shareManager;
-	private ICloudIdManager&MockObject $cloudIdManager;
+	private ICloudIdManager $cloudIdManager;
 	private IActivityManager&MockObject $activityManager;
 	private INotificationManager&MockObject $notificationManager;
 	private IURLGenerator&MockObject $urlGenerator;
@@ -97,7 +115,7 @@ class CloudFederationProviderFilesTest extends TestCase {
 		$this->addressHandler = $this->createMock(AddressHandler::class);
 		$this->userManager = $this->createMock(IUserManager::class);
 		$this->shareManager = $this->createMock(IManager::class);
-		$this->cloudIdManager = $this->createMock(ICloudIdManager::class);
+		$this->cloudIdManager = clone Server::get(ICloudIdManager::class);
 		$this->activityManager = $this->createMock(IActivityManager::class);
 		$this->notificationManager = $this->createMock(INotificationManager::class);
 		$this->urlGenerator = $this->createMock(IURLGenerator::class);
@@ -153,6 +171,156 @@ class CloudFederationProviderFilesTest extends TestCase {
 			->willReturn(true);
 		$this->federatedShareProvider->method('isIncomingServer2serverShareEnabled')
 			->willReturn(true);
+	}
+
+	public static function incomingOwners(): iterable {
+		$ambiguous = 'a@source.example/team@other.example';
+		yield 'legacy subfolder' => [$ambiguous, 'source.example', false, ['a', 'https://source.example/team@other.example/']];
+		yield 'outer authority' => [$ambiguous, 'other.example', true, ['a@source.example/team', 'https://other.example/'], 'folder', null, 'b@issuer.example/Team'];
+		yield 'distinct sender needs compatible readers' => ['alice@other.example', false, false, null, 'file', 'Zoë@hub.example'];
+		yield 'unsigned' => [$ambiguous, null, true, null];
+		yield 'disabled' => [$ambiguous, false, true, null];
+		yield 'nested before rollout' => [$ambiguous, 'other.example', false, null];
+		yield 'unicode before rollout' => ['Zoë@other.example', false, false, null];
+		yield 'unicode' => ['Zoë@other.example:8443', 'other.example:8443', true, ['Zoë', 'https://other.example:8443/']];
+		yield 'opaque user' => ['a:/index.php/測@other.example', null, true, ['a:/index.php/測', 'https://other.example/']];
+		yield 'invalid legacy path' => ['a@source.example/team?x@other.example', false, true, ['a@source.example/team?x', 'https://other.example/']];
+		yield 'registered owner' => ['alias@other.example', 'registered.example', false, ['resolved', 'https://registered.example/']];
+		yield 'zero owner' => ['0@other.example', false, true, ['0', 'https://other.example/']];
+		yield 'zero recipient' => ['alice@other.example', 'other.example', true, ['alice', 'https://other.example/'], 'file', null, '0'];
+		yield 'same host ambiguous' => ['a@other.example/App@other.example', 'other.example', true, null];
+		yield 'both origins verify' => [$ambiguous, ['source.example', 'other.example'], true, null];
+		yield 'canonical recipient subfolder' => ['a@other.example/App/', false, false, ['a', 'https://other.example/App/'], 'file', null, 'b', 'local.example/App@local.example'];
+		yield 'subfolder' => ['alice@other.example/App', false, false, ['alice', 'https://other.example/App/']];
+		yield 'ordinary' => ['alice@other.example', null, false, ['alice', 'https://other.example/']];
+		yield 'distinct sender' => ['alice@other.example', false, false, ['alice', 'https://other.example/'], 'file', 'bob@hub.example'];
+		yield 'owner signs reshare' => ['alice@other.example', 'other.example', false, ['alice', 'https://other.example/'], 'file', 'bob@hub.example'];
+		yield 'sender does not replace owner authority' => ['alice@other.example', 'hub.example', true, null, 'file', 'bob@hub.example'];
+		yield 'invalid sender' => ['alice@other.example', null, true, null, 'file', 'bob@hub.example:0'];
+		yield 'unrelated origin' => [$ambiguous, 'unknown.example', true, null];
+		yield 'owner does not fit storage' => [str_repeat('a', 256) . '@other.example', 'other.example', true, null];
+		yield 'invalid port' => ['alice@other.example:65536', false, true, null];
+	}
+
+	#[DataProvider('incomingOwners')]
+	public function testIncomingOwner(string $owner, string|array|false|null $origin, bool $writes, ?array $expected, string $resource = 'file', ?string $sender = null, string $recipient = 'b', string $local = 'local.example'): void {
+		$this->enableS2S();
+		$this->urlGenerator->method('getAbsoluteURL')->willReturn('https://local.example/share');
+		$this->urlGenerator->method('linkToRouteAbsolute')->willReturn('https://local.example/files');
+		$peer = $this->createMock(IOCMProvider::class);
+		$peer->method('getCapabilities')->willReturn(new OCMCapabilities());
+		$this->discoveryService->method('discover')->willReturn($peer);
+		$sender ??= $owner;
+		$request = $this->createMock(IRequest::class);
+		$request->method('getParam')->willReturnMap([['sender', null, $sender], ['senderDisplayName', null, 'Sender']]);
+		$this->appConfig->method('getValueBool')->willReturnCallback(static fn ($app, $key) => match ($key) {
+			OCMSignatoryManager::APPCONFIG_SIGN_DISABLED => $origin === false,
+			'ocm_identity_writes' => $app === 'core' && $writes,
+			default => false,
+		});
+		$this->signatureManager->method('extractIdentityFromUri')->willReturnCallback(Signatory::extractIdentityFromUri(...));
+		if (is_string($origin) || is_array($origin)) {
+			$this->signatureManager->method('getIncomingSignedRequest')->willReturnCallback(function ($manager, $body, $suppliedOrigin) use ($origin, $owner, $sender) {
+				if (!in_array($suppliedOrigin, (array)$origin, true)) {
+					throw new SignatureException();
+				}
+				$signed = $this->createMock(IIncomingSignedRequest::class);
+				$signed->method('getOrigin')->willReturn($suppliedOrigin);
+				$signed->method('getBody')->willReturn(json_encode(compact('owner', 'sender'), JSON_THROW_ON_ERROR));
+				return $signed;
+			});
+		} elseif ($origin === null) {
+			$this->signatureManager->method('getIncomingSignedRequest')->willThrowException(new SignatureNotFoundException());
+			$this->signatureManager->method('getSignatory')->willThrowException(new SignatoryNotFoundException());
+		} else {
+			$this->signatureManager->expects($this->never())->method('getIncomingSignedRequest');
+		}
+		$ids = $this->cloudIdManager;
+		$resolver = $this->createMock(ICloudIdResolver::class);
+		$resolver->method('isValidCloudId')->willReturnCallback(static fn ($id) => $id === 'alias@other.example');
+		$resolver->method('resolveCloudId')->willReturn($ids->resolveCloudId('resolved@registered.example'));
+		$ids->registerCloudIdResolver($resolver);
+		$dispatcher = $this->createMock(IEventDispatcher::class);
+		$discovery = new OCMDiscoveryService($this->createMock(ICacheFactory::class), $this->clientService, $dispatcher,
+			$this->config, $this->appConfig, $this->urlGenerator, $this->signatureManager, $this->signatoryManager, $ids, $this->logger);
+		$this->cloudFederationProviderManager->method('getCloudFederationProvider')->willReturn($this->provider);
+		$controller = new RequestHandlerController('cloud_federation_api', $request, $this->logger, $this->userManager,
+			$this->groupManager, $this->urlGenerator, $this->cloudFederationProviderManager,
+			new Config($this->cloudFederationProviderManager, $this->logger), $dispatcher, $this->appConfig,
+			new CloudFederationFactory($this->discoveryService, $ids, $this->urlGenerator, $this->logger), $ids, $discovery);
+
+		$this->urlGenerator->method('getBaseUrl')->willReturn('https://' . $local);
+		$handler = new AddressHandler($this->urlGenerator, $this->createMock(IL10N::class), $ids, $this->userManager);
+		$this->addressHandler->method('splitUserRemote')->willReturnCallback($handler->splitUserRemote(...));
+		$this->addressHandler->method('requiresOcmParser')->willReturnCallback($handler->requiresOcmParser(...));
+		$this->filenameValidator->method('isFilenameValid')->willReturn(true);
+		$this->userManager->method('getUserNameFromLoginName')->willReturnArgument(0);
+		$this->userManager->method('userExists')->willReturn(true);
+		$this->userManager->method('get')->willReturnCallback(function ($uid) {
+			$user = $this->createMock(IUser::class);
+			$user->method('getUID')->willReturn($uid);
+			return $user;
+		});
+		$activity = Server::get(IActivityManager::class)->generateEvent();
+		$this->activityManager->method('generateEvent')->willReturn($activity);
+		$stored = null;
+		$this->externalShareManager->method('addShare')->willReturnCallback(static function (ExternalShare $share, IUser $user) use (&$stored) {
+			$share->setShareWith($user);
+			$stored = $share;
+		});
+		$notification = Server::get(INotificationManager::class)->createNotification();
+		$this->notificationManager->method('createNotification')->willReturn($notification);
+		if (!is_string($origin) && $expected === null && $writes) {
+			$this->federatedShareProvider->expects($this->never())->method('isIncomingServer2serverShareEnabled');
+		}
+		$response = $controller->addShare($recipient . '@' . $local, 'Report', null, '12', $owner, 'Owner', null, null,
+			['name' => 'webdav', 'options' => ['sharedSecret' => 'secret']], 'user', $resource);
+		self::assertSame($expected ? 201 : 400, $response->getStatus(), json_encode($response->getData()));
+		self::assertSame($expected, $stored ? [$stored->getOwner(), $stored->getRemote()] : null);
+		if (!$writes && !$expected) {
+			self::assertStringContainsString('compatible', $response->getData()['message']);
+		}
+		if ($expected) {
+			self::assertSame([$owner, $sender], array_slice($notification->getSubjectParameters(), 0, 2));
+			self::assertSame($recipient, $response->getData()['recipientUserId']);
+			$event = Server::get(RemoteShares::class)->parse('en', $activity);
+			$actor = $event->getRichSubjectParameters()['user'];
+			self::assertSame($expected, [$actor['id'], $actor['server'] . '/']);
+			$users = Server::get(Notifier::class)->prepare($notification, 'en')->getRichSubjectParameters();
+			$author = $users['behalf'] ?? $users['user'];
+			self::assertSame($expected, [$author['id'], $author['server'] . '/']);
+			if ($sender !== $owner) {
+				self::assertSame('bob', $users['user']['id']);
+				self::assertSame('Sender', $users['user']['name']);
+			}
+			if (is_string($origin)) {
+				$this->shareProviderFactory->method('getProviderForType')->willReturn($this->federatedShareProvider);
+				$this->federatedShareProvider->method('getShareByToken')->willThrowException(new ShareNotFound());
+				$this->externalShareManager->method('getShareByToken')->willReturn($stored);
+				$this->externalShareMapper->method('getShareByRemoteIdAndToken')->willReturn($stored);
+				$this->externalShareMapper->expects($this->once())->method('delete')->with($stored);
+				$response = $controller->receiveNotification('SHARE_UNSHARED', 'file', '12', ['sharedSecret' => 'secret'], null, null);
+				self::assertSame(201, $response->getStatus(), json_encode($response->getData()));
+			}
+		}
+	}
+
+	public function testUnsharedActivityUsesStoredPair(): void {
+		$this->enableS2S();
+		$row = new ExternalShare();
+		$row->generateId();
+		$row->setRemote('https://other.example/');
+		$row->setOwner('a@source.example/team');
+		$row->setUser('bob');
+		$row->setName('Report');
+		$row->setShareType(IShare::TYPE_USER);
+		$row->setAccepted(IShare::STATUS_PENDING);
+		$this->externalShareMapper->method('getShareByRemoteIdAndToken')->willReturn($row);
+		$event = Server::get(IActivityManager::class)->generateEvent();
+		$this->activityManager->method('generateEvent')->willReturn($event);
+		$this->provider->notificationReceived('SHARE_UNSHARED', '12', ['sharedSecret' => 'secret']);
+		$actor = Server::get(RemoteShares::class)->parse('en', $event)->getRichSubjectParameters()['user'];
+		self::assertSame([$row->getOwner(), $row->getRemote()], [$actor['id'], $actor['server'] . '/']);
 	}
 
 	private function buildShare(array $requirements = []): ICloudFederationShare&MockObject {
