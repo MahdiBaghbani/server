@@ -78,7 +78,7 @@
 					:fileInfo="fileInfo"
 					:linkShares="linkShares"
 					:reshare="reshare"
-					:shares="shares"
+					:shares="[...shares, ...externalShares]"
 					:placeholder="internalShareInputPlaceholder"
 					@open-sharing-details="toggleShareDetailsView" />
 
@@ -124,7 +124,7 @@
 					:isExternal="true"
 					:placeholder="externalShareInputPlaceholder"
 					:reshare="reshare"
-					:shares="shares"
+					:shares="[...shares, ...externalShares]"
 					@open-sharing-details="toggleShareDetailsView" />
 				<!-- Non link external shares list -->
 				<SharingList

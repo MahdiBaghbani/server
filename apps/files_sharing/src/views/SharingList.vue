@@ -56,8 +56,12 @@ export default {
 
 		isUnique() {
 			return (share) => {
+				// An address with several "@" does not tell where the user ends
+				if (share.type === ShareType.Remote && share.shareWithUser && share.shareWith.split('@').length > 2) {
+					return false
+				}
 				return [...this.shares].filter((item) => {
-					return share.type === ShareType.User && share.shareWithDisplayName === item.shareWithDisplayName
+					return [ShareType.User, ShareType.Remote].includes(share.type) && share.shareWithDisplayName === item.shareWithDisplayName
 				}).length <= 1
 			}
 		},

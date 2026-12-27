@@ -21,8 +21,8 @@
 				:href="share.shareWithLink"
 				class="sharing-entry__summary__desc">
 				<span>{{ title }}
-					<span v-if="!isUnique" class="sharing-entry__summary__desc-unique">
-						({{ share.shareWithDisplayNameUnique }})
+					<span v-if="!isUnique" class="sharing-entry__summary__desc-unique" :title="uniqueName">
+						({{ uniqueName }})
 					</span>
 					<small v-if="hasStatus && share.status.message">({{ share.status.message }})</small>
 				</span>
@@ -96,6 +96,13 @@ export default {
 				})
 			}
 			return title
+		},
+
+		uniqueName() {
+			const { shareWithUser, shareWithServer, shareWithDisplayNameUnique } = this.share
+			return shareWithUser
+				? `${shareWithUser} ${t('files_sharing', 'on {server}', { server: shareWithServer })}`
+				: shareWithDisplayNameUnique
 		},
 
 		tooltip() {

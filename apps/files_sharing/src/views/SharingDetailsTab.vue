@@ -435,8 +435,13 @@ export default {
 				case ShareType.Room:
 					return t('files_sharing', 'Share in conversation')
 				case ShareType.Remote: {
-					const [user, server] = this.share.shareWith.split('@')
-					if (this.config.showFederatedSharesAsInternal) {
+					const { shareWith, shareWithUser, shareWithServer } = this.share
+					const parts = shareWith.split('@')
+					const [user, server] = shareWithUser
+						? [shareWithUser, shareWithServer]
+						: parts.length === 2 ? parts : [shareWith]
+					// A user containing an "@" would look like the whole address without its server
+					if (!server || (this.config.showFederatedSharesAsInternal && !user.includes('@'))) {
 						return t('files_sharing', 'Share with {user}', { user })
 					}
 					return t('files_sharing', 'Share with {user} on remote server {server}', { user, server })
@@ -1206,6 +1211,7 @@ export default {
 					permissions: this.share.permissions,
 					shareType: this.share.type,
 					shareWith: this.share.shareWith,
+					ocmContact: this.share._share.ocmContact,
 					attributes: this.share.attributes,
 					note: this.share.note,
 					fileInfo: this.fileInfo,
@@ -1296,6 +1302,7 @@ export default {
 					path,
 					shareType: share.shareType,
 					shareWith: share.shareWith,
+					ocmContact: share.ocmContact,
 					permissions: share.permissions,
 					expireDate: share.expireDate,
 					attributes: JSON.stringify(share.attributes),

@@ -46,6 +46,16 @@ import Share from '../models/Share.ts'
 import Config from '../services/ConfigService.ts'
 import logger from '../services/logger.ts'
 
+/**
+ * Normalize the host case and default HTTPS port, resolved servers only keep the scheme for HTTP
+ *
+ * @param {string} server the resolved server
+ * @return {string}
+ */
+function normalizeServer(server) {
+	return server.replace(/^(http:\/\/)?[^/?#]+/, (origin, http) => http ? origin.toLowerCase() : origin.toLowerCase().replace(/:443$/, ''))
+}
+
 export default {
 	name: 'SharingInput',
 
@@ -239,6 +249,7 @@ export default {
 						itemType: this.fileInfo.type === 'dir' ? 'folder' : 'file',
 						search,
 						lookup,
+						ocmContacts: true,
 						perPage: this.config.maxAutocompleteResults,
 						shareType,
 					},
@@ -388,19 +399,8 @@ export default {
 						if (emails.indexOf(share.value.shareWith.trim()) !== -1) {
 							return arr
 						}
-					} else { // filter out existing shares
-						// creating an object of uid => type
-						const sharesObj = this.shares.reduce((obj, elem) => {
-							obj[elem.shareWith] = elem.type
-							return obj
-						}, {})
-
-						// if shareWith is the same and the share type too, ignore it
-						const key = share.value.shareWith.trim()
-						if (key in sharesObj
-							&& sharesObj[key] === share.value.shareType) {
-							return arr
-						}
+					} else if (this.shares.some((existing) => this.isSameRecipient(existing, share.value))) {
+						return arr
 					}
 
 					// ALL GOOD
@@ -411,6 +411,24 @@ export default {
 				}
 				return arr
 			}, [])
+		},
+
+		/**
+		 * Check whether a suggestion targets the recipient of an existing share
+		 *
+		 * @param {Share} existing the existing share
+		 * @param {object} value the suggestion value
+		 * @return {boolean}
+		 */
+		isSameRecipient(existing, value) {
+			const { shareType, shareWith, user, server } = value
+			if (existing.type !== shareType) {
+				return false
+			}
+			if (user && existing.shareWithUser) {
+				return existing.shareWithUser === user && normalizeServer(existing.shareWithServer) === normalizeServer(server)
+			}
+			return existing.shareWith === shareWith.trim()
 		},
 
 		/**
@@ -494,6 +512,8 @@ export default {
 				subname = result.shareWithDisplayNameUnique ?? ''
 			} else if (result.value.shareType === ShareType.Email) {
 				subname = result.value.shareWith
+			} else if (result.value.ocmContact) {
+				subname = `${t('files_sharing', 'on {server}', { server: result.value.server })} (${result.value.user})`
 			} else if (result.value.shareType === ShareType.Remote || result.value.shareType === ShareType.RemoteGroup) {
 				if (this.config.showFederatedSharesAsInternal) {
 					subname = result.extra?.email?.value ?? ''
@@ -508,6 +528,9 @@ export default {
 			return {
 				shareWith: result.value.shareWith,
 				shareType: result.value.shareType,
+				server: result.value.server,
+				shareWithUser: result.value.user,
+				ocmContact: result.value.ocmContact,
 				user: result.uuid || result.value.shareWith,
 				isNoUser: result.value.shareType !== ShareType.User,
 				displayName,

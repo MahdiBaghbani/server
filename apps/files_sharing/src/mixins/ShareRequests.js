@@ -21,6 +21,7 @@ export default {
 		 * @param {string} data.path  path to the file/folder which should be shared
 		 * @param {number} data.shareType  0 = user; 1 = group; 3 = public link; 6 = federated cloud share
 		 * @param {string} data.shareWith  user/group id with which the file should be shared (optional for shareType > 1)
+		 * @param {string} [data.ocmContact]  identifier of the selected OCM contact address
 		 * @param {boolean} [data.publicUpload]  allow public upload to a public shared folder
 		 * @param {string} [data.password]  password to protect public link Share with
 		 * @param {number} [data.permissions]  1 = read; 2 = update; 4 = create; 8 = delete; 16 = share; 31 = all (default: 31, for public shares: 1)
@@ -32,9 +33,9 @@ export default {
 		 * @return {Share} the new share
 		 * @throws {Error}
 		 */
-		async createShare({ path, permissions, shareType, shareWith, publicUpload, password, sendPasswordByTalk, expireDate, label, note, attributes }) {
+		async createShare({ path, permissions, shareType, shareWith, ocmContact, publicUpload, password, sendPasswordByTalk, expireDate, label, note, attributes }) {
 			try {
-				const request = await axios.post(shareUrl, { path, permissions, shareType, shareWith, publicUpload, password, sendPasswordByTalk, expireDate, label, note, attributes })
+				const request = await axios.post(shareUrl, { path, permissions, shareType, shareWith, ocmContact, publicUpload, password, sendPasswordByTalk, expireDate, label, note, attributes })
 				if (!request?.data?.ocs) {
 					throw request
 				}
