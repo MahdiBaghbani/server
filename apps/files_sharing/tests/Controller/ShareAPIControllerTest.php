@@ -8,6 +8,7 @@
 
 namespace OCA\Files_Sharing\Tests\Controller;
 
+use OC\Collaboration\Collaborators\RemotePlugin;
 use OC\Files\Cache\CacheDependencies;
 use OC\Files\Storage\Wrapper\Wrapper;
 use OC\Files\View;
@@ -23,6 +24,8 @@ use OCP\AppFramework\OCS\OCSException;
 use OCP\AppFramework\OCS\OCSForbiddenException;
 use OCP\AppFramework\OCS\OCSNotFoundException;
 use OCP\Constants;
+use OCP\Federation\ICloudIdManager;
+use OCP\Federation\ICloudIdResolver;
 use OCP\Files\Cache\ICache;
 use OCP\Files\Cache\ICacheEntry;
 use OCP\Files\File;
@@ -60,6 +63,7 @@ use OCP\Share\IShare;
 use OCP\UserStatus\IManager as IUserStatusManager;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
@@ -2327,6 +2331,60 @@ class ShareAPIControllerTest extends TestCase {
 		$this->assertEquals($expected->getData(), $result->getData());
 	}
 
+	#[Group('DB')]
+	#[TestWith(['selected'])]
+	#[TestWith(['stale'])]
+	#[TestWith(['disabled'])]
+	#[TestWith(['changed'])]
+	#[TestWith(['invalid'])]
+	#[TestWith(['manual'])]
+	public function testCreateShareOcmContact(string $choice): void {
+		$id = $choice === 'invalid' ? 'alice@bad:port' : 'alice@issuer.example/realm@cloud.example';
+		$contacts = $this->createMock(\OCP\Contacts\IManager::class);
+		$contacts->method('search')->willReturn([[
+			'addressbook-key' => $choice === 'stale' ? 'other' : 'book',
+			'UID' => 'card',
+			'FN' => 'Alice',
+			'CLOUD' => [['value' => $choice === 'changed' ? $id . 'x' : $id, 'X-OCM' => '1']],
+		]]);
+		$this->overwriteService(\OCP\Contacts\IManager::class, $contacts);
+		$this->appConfig->method('getValueBool')->with('core', 'ocm_identity_writes')->willReturn($choice !== 'disabled');
+		[$folder, $node] = $this->getNonSharedUserFile();
+		$this->rootFolder->method('getUserFolder')->willReturn($folder);
+		$folder->method('get')->willReturn($node);
+		$folder->method('getById')->willReturn([]);
+		$share = $this->newShare();
+		$this->shareManager->method('newShare')->willReturn($share);
+		$this->shareManager->method('createShare')->willReturnArgument(0);
+
+		if (!in_array($choice, ['selected', 'manual'], true)) {
+			$this->expectException(OCSBadRequestException::class);
+		}
+		$this->mockFormatShare()->createShare(
+			'file', Constants::PERMISSION_READ, IShare::TYPE_REMOTE, $id,
+			attributes: $choice === 'manual' ? '[{"scope":"federation","key":"ocm","value":true}]' : null,
+			ocmContact: $choice === 'manual' ? null : RemotePlugin::ocmContactId('book', 'card', $id),
+		);
+		self::assertSame($choice === 'selected', $share->getAttributes()?->getAttribute('federation', 'ocm') === true);
+		$expectedName = $choice === 'selected' ? 'alice@issuer.example/realm (cloud.example)' : 'alice (issuer.example/realm@cloud.example)';
+		self::assertSame($expectedName, $share->getSharedWithDisplayName());
+
+		$share->setShareOwner($this->currentUser);
+		$this->shareManager->method('getShareById')->willReturn($share);
+		$this->shareManager->expects($this->once())->method('updateShare')->willReturnArgument(0);
+		$this->mockFormatShare()->updateShare('42', attributes: '[
+			{"scope":"federation","key":"ocm","value":false},
+			{"scope":"federation","key":"ocmInitiator","value":true},
+			{"scope":"federation","key":"ocmOwner","value":true},
+			{"scope":"permissions","key":"download","value":false}
+		]');
+		$attributes = $share->getAttributes();
+		self::assertSame($choice === 'selected' ? true : null, $attributes->getAttribute('federation', 'ocm'));
+		self::assertNull($attributes->getAttribute('federation', 'ocmInitiator'));
+		self::assertNull($attributes->getAttribute('federation', 'ocmOwner'));
+		self::assertFalse($attributes->getAttribute('permissions', 'download'));
+	}
+
 	public function testCreateShareRemoteGroup(): void {
 		$share = $this->newShare();
 		$this->shareManager->method('newShare')->willReturn($share);
@@ -3997,6 +4055,8 @@ class ShareAPIControllerTest extends TestCase {
 		$expects = [
 			'expiration' => '2001-02-03 04:05:06',
 			'share_with' => 'user@server.com',
+			'share_with_user' => 'user',
+			'share_with_server' => 'server.com',
 			'share_with_displayname' => 'foobar',
 			'is_trusted_server' => false,
 		];
@@ -4590,7 +4650,11 @@ class ShareAPIControllerTest extends TestCase {
 	}
 
 	#[Group('DB')]
-	public function testFormatShareWithFederatedShareWithAtInUsername(): void {
+	#[TestWith(['recipient@domain.com@remoteserver.com', 'recipient@domain.com', 'remoteserver.com'])]
+	#[TestWith(['alice@issuer.example/realm@cloud.example', 'alice', 'issuer.example/realm@cloud.example'])]
+	#[TestWith(['alice@issuer.example/realm@cloud.example', 'alice@issuer.example/realm', 'cloud.example', true])]
+	#[TestWith(['alias@other.example', 'alice', 'cloud.example', true, true])]
+	public function testFormatShareWithFederatedShareWithAtInUsername(string $address, string $user, string $serverName, bool $marked = false, bool $alias = false): void {
 		$nodeId = 12;
 		$nodePath = '/test.txt';
 
@@ -4617,7 +4681,7 @@ class ShareAPIControllerTest extends TestCase {
 		$share = $this->createShare(
 			1,
 			IShare::TYPE_REMOTE,
-			'recipient@domain.com@remoteserver.com',
+			$address,
 			'sender@testserver.com',
 			'shareOwner',
 			$node,
@@ -4626,7 +4690,8 @@ class ShareAPIControllerTest extends TestCase {
 			null,
 			2,
 			$nodePath,
-			$nodeId
+			$nodeId,
+			attributes: $marked ? $this->newShare()->newAttributes()->setAttribute('federation', 'ocm', true) : null,
 		);
 
 		$this->previewManager->method('isAvailable')->with($node)->willReturn(false);
@@ -4640,14 +4705,37 @@ class ShareAPIControllerTest extends TestCase {
 			->willReturnArgument(0);
 		$this->rootFolder->method('getUserFolder')->with($this->currentUser)->willReturn($userFolder);
 
-		$serverName = 'remoteserver.com';
-		$this->trustedServers->method('isTrustedServer')
-			->with($serverName)
-			->willReturn(true);
+		$contacts = $this->createMock(\OCP\Contacts\IManager::class);
+		$contacts->method('search')->willReturn([
+			['FN' => 'Alice', 'CLOUD' => [$address]],
+			['FN' => 'Bob', 'CLOUD' => [$address]],
+		]);
+		$this->overwriteService(\OCP\Contacts\IManager::class, $contacts);
+
+		if ($alias) {
+			$manager = clone Server::get(ICloudIdManager::class);
+			$resolver = $this->createMock(ICloudIdResolver::class);
+			$resolver->method('isValidCloudId')->willReturn(true);
+			$resolver->expects(self::once())->method('resolveCloudId')->with($address)
+				->willReturn($manager->createCloudId($address, $user, 'https://' . $serverName));
+			$manager->registerCloudIdResolver($resolver);
+			$this->overwriteService(ICloudIdManager::class, $manager);
+			$this->invokePrivate($this->ocs, 'trustedServers', [null]);
+		} else {
+			$this->trustedServers->expects(self::once())->method('isTrustedServer')
+				->with($serverName)
+				->willReturn(true);
+		}
 
 		$result = $this->invokePrivate($this->ocs, 'formatShare', [$share]);
 
-		$this->assertTrue($result['is_trusted_server']);
+		if (!$alias) {
+			$this->assertTrue($result['is_trusted_server']);
+		}
+		$this->assertSame($user, $result['share_with_user'] ?? null);
+		$this->assertSame($serverName, $result['share_with_server'] ?? null);
+		$expectedName = $address === 'alice@issuer.example/realm@cloud.example' ? "$user ($serverName)" : 'Alice';
+		$this->assertSame($expectedName, $result['share_with_displayname']);
 	}
 
 	public function testOwnerCanAlwaysDownload(): void {

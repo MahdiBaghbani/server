@@ -390,7 +390,7 @@ class AddressBookImplTest extends TestCase {
 		$vCard->add($vCard->createProperty('FN', 'Full Name'));
 
 		// Multi-value properties
-		$vCard->add($vCard->createProperty('CLOUD', 'cloud-user1@localhost'));
+		$vCard->add($vCard->createProperty('CLOUD', 'cloud-user1@localhost', ['X-OCM' => '1']));
 		$vCard->add($vCard->createProperty('CLOUD', 'cloud-user2@example.tld'));
 
 		$property = $vCard->createProperty('EMAIL', 'email-user1@localhost');
@@ -433,7 +433,7 @@ class AddressBookImplTest extends TestCase {
 			'VERSION' => '4.0',
 			'FN' => 'Full Name',
 			'CLOUD' => [
-				['type' => '', 'value' => 'cloud-user1@localhost'],
+				['type' => '', 'value' => 'cloud-user1@localhost', 'X-OCM' => '1'],
 				['type' => '', 'value' => 'cloud-user2@example.tld'],
 			],
 			'EMAIL' => [

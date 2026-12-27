@@ -1134,6 +1134,7 @@ class CardDavBackendTest extends TestCase {
 		$vCards[0]->add(new Text($vCards[0], 'UID', 'uid-0'));
 		$vCards[0]->add(new Text($vCards[0], 'FN', 'John Doe'));
 		$vCards[0]->add(new Text($vCards[0], 'CLOUD', 'john@nextcloud.com'));
+		$vCards[0]->add('CLOUD', 'Zoë@cloud.example', ['X-OCM' => '1']);
 
 		$vCards[1] = new VCard();
 		$vCards[1]->add(new Text($vCards[1], 'UID', 'uid-1'));
@@ -1163,6 +1164,7 @@ class CardDavBackendTest extends TestCase {
 		$propertyRows = [
 			[$vCardIds[0], 'FN', 'John Doe'],
 			[$vCardIds[0], 'CLOUD', 'John@nextcloud.com'],
+			[$vCardIds[0], 'CLOUD', 'Zoë@cloud.example'],
 			[$vCardIds[1], 'FN', 'John M. Doe'],
 			[$vCardIds[2], 'FN', 'find without options'],
 			[$vCardIds[2], 'CLOUD', 'peter_pan@nextcloud.com'],
@@ -1232,6 +1234,13 @@ class CardDavBackendTest extends TestCase {
 				'options' => ['limit' => 1, 'offset' => 1],
 				'expectedUris' => ['uri1'],
 				'expectedNeedles' => ['John M. Doe'],
+			],
+			'OCM user with Unicode' => [
+				'pattern' => 'Zoë@cloud.example',
+				'properties' => ['CLOUD'],
+				'options' => [],
+				'expectedUris' => ['uri0'],
+				'expectedNeedles' => ['John Doe'],
 			],
 			'underscore is escaped by default' => [
 				'pattern' => '_',

@@ -48,6 +48,8 @@ namespace OCA\Files_Sharing;
  *     share_with_displayname?: string,
  *     share_with_displayname_unique?: ?string,
  *     share_with_link?: string,
+ *     share_with_server?: string,
+ *     share_with_user?: string,
  *     status?: array{clearAt: int|null, icon: ?string, message: ?string, status: string},
  *     stime: int,
  *     storage: int,
@@ -176,6 +178,8 @@ namespace OCA\Files_Sharing;
  *     type: string,
  *     value: Files_SharingShareeValue&array{
  *         server: string,
+ *         user?: string,
+ *         ocmContact?: string,
  *     }
  * }
  *

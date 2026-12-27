@@ -35,7 +35,7 @@ class Search implements ISearch {
 	}
 
 	#[\Override]
-	public function filteredSearch(string $search, array $shareTypes, bool $lookup, ?string $itemType, ?string $itemId, int $limit, int $offset, bool $sendFilterEvent = true): array {
+	public function filteredSearch(string $search, array $shareTypes, bool $lookup, ?string $itemType, ?string $itemId, int $limit, int $offset, bool $sendFilterEvent = true, bool $ocmContacts = false): array {
 		$hasMoreResults = false;
 
 		// Trim leading and trailing whitespace characters, e.g. when query is copy-pasted
@@ -57,7 +57,11 @@ class Search implements ISearch {
 					// we are in GlobalScale, we ignore local accounts and prefer the result from lookup
 					continue;
 				}
-				$hasMoreResults = $searchPlugin->search($search, $limit, $offset, $searchResult) || $hasMoreResults;
+				if ($searchPlugin instanceof RemotePlugin) {
+					$hasMoreResults = $searchPlugin->search($search, $limit, $offset, $searchResult, $ocmContacts) || $hasMoreResults;
+				} else {
+					$hasMoreResults = $searchPlugin->search($search, $limit, $offset, $searchResult) || $hasMoreResults;
+				}
 			}
 		}
 

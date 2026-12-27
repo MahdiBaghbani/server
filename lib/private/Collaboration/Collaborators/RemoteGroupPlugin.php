@@ -38,7 +38,12 @@ class RemoteGroupPlugin implements ISearchPlugin {
 		$resultType = new SearchResultType('remote_groups');
 
 		if ($this->enabled && $this->cloudIdManager->isValidCloudId($search) && $offset === 0) {
-			[$remoteGroup, $serverUrl] = $this->splitGroupRemote($search);
+			try {
+				[$remoteGroup, $serverUrl] = $this->splitGroupRemote($search);
+			} catch (\InvalidArgumentException) {
+				$searchResult->addResultSet($resultType, [], []);
+				return false;
+			}
 			$result['exact'][] = [
 				'label' => $remoteGroup . " ($serverUrl)",
 				'guid' => $remoteGroup,
