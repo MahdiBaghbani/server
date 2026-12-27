@@ -64,9 +64,18 @@ class OCMRequestController extends Controller {
 				break;
 			}
 		}
+		// an accepted invite names the server of the sender, the user is not needed
+		if ($ocmAddress === null && is_string($params['recipientProvider'] ?? null) && $params['recipientProvider'] !== '') {
+			$ocmAddress = 'invite@' . $params['recipientProvider'];
+		}
 
 		try {
 			$signedRequest = $this->ocmDiscoveryService->getIncomingSignedRequest($ocmAddress);
+			// the listeners rely on this field, so it has to be the server that signed
+			$recipientProvider = json_decode($signedRequest?->getBody() ?? '', true)['recipientProvider'] ?? null;
+			if (is_string($recipientProvider)) {
+				$this->ocmDiscoveryService->confirmRequestOrigin($signedRequest?->getOrigin(), 'invite@' . $recipientProvider);
+			}
 		} catch (IncomingRequestException $e) {
 			$this->logger->warning('incoming ocm request exception', ['exception' => $e]);
 			$response = new JSONResponse(['message' => $e->getMessage(), 'validationErrors' => []], Http::STATUS_BAD_REQUEST);
