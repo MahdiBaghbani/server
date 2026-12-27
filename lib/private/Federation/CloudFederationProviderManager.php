@@ -17,6 +17,7 @@ use OCP\Federation\ICloudFederationNotification;
 use OCP\Federation\ICloudFederationProvider;
 use OCP\Federation\ICloudFederationProviderManager;
 use OCP\Federation\ICloudFederationShare;
+use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
 use OCP\Http\Client\IClient;
 use OCP\Http\Client\IClientService;
@@ -105,12 +106,17 @@ class CloudFederationProviderManager implements ICloudFederationProviderManager 
 		}
 	}
 
+	private function getRecipient(ICloudFederationShare $share): ICloudId {
+		$recipient = $share instanceof CloudFederationShare ? $share->getRecipient() : null;
+		return $recipient ?? $this->cloudIdManager->resolveCloudId($share->getShareWith());
+	}
+
 	/**
 	 * @deprecated 29.0.0 - Use {@see sendCloudShare()} instead and handle errors manually
 	 */
 	#[\Override]
 	public function sendShare(ICloudFederationShare $share) {
-		$cloudID = $this->cloudIdManager->resolveCloudId($share->getShareWith());
+		$cloudID = $this->getRecipient($share);
 		try {
 			try {
 				$response = $this->postOcmPayload($cloudID->getRemote(), '/shares', $share->getShare());
@@ -142,7 +148,7 @@ class CloudFederationProviderManager implements ICloudFederationProviderManager 
 	 */
 	#[\Override]
 	public function sendCloudShare(ICloudFederationShare $share): IResponse {
-		$cloudID = $this->cloudIdManager->resolveCloudId($share->getShareWith());
+		$cloudID = $this->getRecipient($share);
 		$client = $this->httpClientService->newClient();
 		try {
 			return $this->postOcmPayload($cloudID->getRemote(), '/shares', $share->getShare(), $client);

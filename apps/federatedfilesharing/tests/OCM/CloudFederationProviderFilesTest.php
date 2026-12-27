@@ -12,6 +12,7 @@ namespace OCA\FederatedFileSharing\Tests\OCM;
 use OC\Federation\CloudFederationFactory;
 use OC\OCM\OCMDiscoveryService;
 use OC\OCM\OCMSignatoryManager;
+use OC\Share20\ShareAttributes;
 use OCA\CloudFederationAPI\Config;
 use OCA\CloudFederationAPI\Controller\RequestHandlerController;
 use OCA\FederatedFileSharing\AddressHandler;
@@ -31,6 +32,7 @@ use OCP\Federation\Exceptions\ActionNotSupportedException;
 use OCP\Federation\Exceptions\BadRequestException;
 use OCP\Federation\Exceptions\ProviderCouldNotAddShareException;
 use OCP\Federation\ICloudFederationFactory;
+use OCP\Federation\ICloudFederationNotification;
 use OCP\Federation\ICloudFederationProviderManager;
 use OCP\Federation\ICloudFederationShare;
 use OCP\Federation\ICloudIdManager;
@@ -551,6 +553,63 @@ class CloudFederationProviderFilesTest extends TestCase {
 		$this->provider->shareReceived($share);
 	}
 
+	#[\PHPUnit\Framework\Attributes\TestWith(['bob@issuer.test/realm@cloud.test'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['bob@cloud.test'])]
+	public function testMarkedNotificationSender(string $id): void {
+		$share = Server::get(IManager::class)->newShare()->setSharedWith($id)->setShareOwner('alice');
+		$share->setAttributes($share->newAttributes()->setAttribute('federation', 'ocm', true));
+		$this->shareProviderFactory->method('getProviderForType')->willReturn($this->federatedShareProvider);
+		$this->federatedShareProvider->method('getShareByToken')->willReturn($share);
+		$this->userManager->method('get')->willReturn($this->createMock(IUser::class));
+		$this->addressHandler->method('requiresOcmParser')->willReturnCallback(Server::get(AddressHandler::class)->requiresOcmParser(...));
+		$sender = $this->provider->getFederationIdFromSharedSecret('secret', []);
+		self::assertLessThanOrEqual(strlen($id), strlen($sender));
+		self::assertSame('https://cloud.test', $this->cloudIdManager->resolveCloudId($sender)->getRemote());
+	}
+
+	public function testResharePromotesOnlyTheMarkedRecipient(): void {
+		$id = 'bob@issuer.test/realm@cloud.test';
+		$share = Server::get(IManager::class)->newShare()->setSharedWith($id)->setShareOwner('alice')
+			->setShareType(IShare::TYPE_REMOTE)->setToken('secret')->setPermissions(31);
+		$share->setAttributes($share->newAttributes()->setAttribute('federation', 'ocm', true));
+		$this->config->method('getAppValue')->willReturnArgument(2);
+		$this->addressHandler->method('splitUserRemote')->willReturn(['carol', 'https://third.example']);
+		$this->federatedShareProvider->method('getShareById')->willReturn($share);
+		$this->federatedShareProvider->method('isThirdPartySharingEnabled')->willReturn(true);
+		$this->federatedShareProvider->expects(self::once())->method('create')->willReturn($share->setId('43'));
+		$this->provider->notificationReceived('REQUEST_RESHARE', '42', [
+			'sharedSecret' => 'secret', 'shareWith' => 'carol@third.example', 'senderId' => '5',
+		]);
+		self::assertSame($id, $share->getSharedBy());
+		self::assertTrue($share->getAttributes()?->getAttribute('federation', 'ocmInitiator'));
+		self::assertNull($share->getAttributes()?->getAttribute('federation', 'ocm'));
+	}
+
+	#[\PHPUnit\Framework\Attributes\TestWith(['SHARE_ACCEPTED'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['SHARE_DECLINED'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['SHARE_DECLINED', true])]
+	public function testReshareResponseGoesToMarkedInitiator(string $response, bool $sameOwner = false): void {
+		$this->enableS2S();
+		$this->userManager->method('userExists')->willReturn(true);
+		$this->federatedShareProvider->method('isOutgoingServer2serverShareEnabled')->willReturn(true);
+		$this->expectAcceptShareActivity('/Docs', ['dir' => '/Docs']);
+		$folder = $this->createMock(IUserFolder::class);
+		$folder->method('getFirstNodeById')->willReturn($this->createMock(Folder::class));
+		$folder->method('getRelativePath')->willReturn('/Docs');
+		$this->rootFolder->method('getUserFolder')->willReturn($folder);
+		$initiator = 'bob@issuer.test/path@cloud.test';
+		$share = $this->buildLocalShare($sameOwner ? $initiator : 'owner');
+		$share->method('getShareType')->willReturn(IShare::TYPE_REMOTE);
+		$share->method('getToken')->willReturn('secret');
+		$share->method('getSharedBy')->willReturn($initiator);
+		$share->method('getAttributes')->willReturn((new ShareAttributes())->setAttribute('federation', 'ocmInitiator', true));
+		$this->cloudFederationFactory->method('getCloudFederationNotification')->willReturn($this->createMock(ICloudFederationNotification::class));
+		$this->federatedShareProvider->method('getShareById')->willReturn($share);
+		$this->addressHandler->method('splitUserRemote')->willReturnCallback(Server::get(AddressHandler::class)->splitUserRemote(...));
+		$this->cloudFederationProviderManager->expects(self::once())->method('sendNotification')->with('https://cloud.test');
+		$this->provider->notificationReceived($response, '42', ['sharedSecret' => 'secret']);
+	}
+
 	public function testReshareRequestRefusedWithoutThirdPartySharing(): void {
 		$share = $this->createMock(IShare::class);
 		$share->method('getShareType')->willReturn(IShare::TYPE_REMOTE);
@@ -692,15 +751,15 @@ class CloudFederationProviderFilesTest extends TestCase {
 		self::invokePrivate($this->provider, 'executeAcceptShare', [$this->buildLocalShare()]);
 	}
 
-	private function buildLocalShare(): IShare {
+	private function buildLocalShare(string $owner = 'owner'): IShare&MockObject {
 		$user = $this->createMock(IUser::class);
-		$user->method('getUID')->willReturn('owner');
-		$this->userManager->method('get')->with('owner')->willReturn($user);
+		$user->method('getUID')->willReturn($owner);
+		$this->userManager->method('get')->with($owner)->willReturn($user);
 
 		$sharedNode = $this->createMock(File::class);
 		$sharedNode->method('getId')->willReturn(42);
 		$share = $this->createMock(IShare::class);
-		$share->method('getShareOwner')->willReturn('owner');
+		$share->method('getShareOwner')->willReturn($owner);
 		$share->method('getSharedWith')->willReturn('recipient@example.com');
 		$share->method('getNode')->willReturn($sharedNode);
 		return $share;

@@ -22,7 +22,9 @@ use OCP\Contacts\IManager as IContactsManager;
 use OCP\DB\QueryBuilder\IQueryBuilder;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\Federation\ICloudFederationProviderManager;
+use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
+use OCP\Federation\ICloudIdResolver;
 use OCP\Files\File;
 use OCP\Files\IRootFolder;
 use OCP\Files\Storage\IStorage;
@@ -57,6 +59,8 @@ class FederatedShareProviderTest extends \Test\TestCase {
 	protected IConfig&MockObject $config;
 	private IAppConfig&MockObject $appConfig;
 	private bool $thirdPartySharing = true;
+	private bool $identityWrites = false;
+	private ?string $localUid = null;
 	protected IUserManager&MockObject $userManager;
 	protected \OCP\GlobalScale\IConfig&MockObject $gsConfig;
 	protected IManager $shareManager;
@@ -80,8 +84,10 @@ class FederatedShareProviderTest extends \Test\TestCase {
 		$this->rootFolder = $this->createMock(IRootFolder::class);
 		$this->config = $this->createMock(IConfig::class);
 		$this->appConfig = $this->createMock(IAppConfig::class);
-		$this->appConfig->method('getValueBool')->with('files_sharing', 'federated_third_party_sharing_enabled', true)
-			->willReturnCallback(fn (): bool => $this->thirdPartySharing);
+		$this->appConfig->method('getValueBool')->willReturnCallback(fn ($app, $key) => match ([$app, $key]) {
+			['files_sharing', 'federated_third_party_sharing_enabled'] => $this->thirdPartySharing,
+			['core', 'ocm_identity_writes'] => $this->identityWrites,
+		});
 		$this->userManager = $this->createMock(IUserManager::class);
 		//$this->addressHandler = new AddressHandler(\OC::$server->getURLGenerator(), $this->l);
 		$this->addressHandler = $this->createMock(AddressHandler::class);
@@ -95,7 +101,7 @@ class FederatedShareProviderTest extends \Test\TestCase {
 		);
 		$this->gsConfig = $this->createMock(\OCP\GlobalScale\IConfig::class);
 
-		$this->userManager->method('userExists')->willReturnCallback(static fn (string $userId): bool => !str_contains($userId, '@'));
+		$this->userManager->method('userExists')->willReturnCallback(fn (string $userId): bool => $userId === $this->localUid || !str_contains($userId, '@'));
 
 		$this->cloudFederationProviderManager = $this->createMock(ICloudFederationProviderManager::class);
 
@@ -458,7 +464,127 @@ class FederatedShareProviderTest extends \Test\TestCase {
 		$share->getId();
 	}
 
-	public function testCreateAlreadyShared(): void {
+	private function destinationShare(string $id): IShare {
+		$node = $this->createMock(File::class);
+		$node->method('getId')->willReturn(42);
+		$handler = new AddressHandler($this->createMock(IURLGenerator::class), $this->l, $this->cloudIdManager, $this->userManager);
+		$this->addressHandler->method('requiresOcmParser')->willReturnCallback($handler->requiresOcmParser(...));
+		$this->addressHandler->method('splitUserRemote')->willReturnCallback($handler->splitUserRemote(...));
+		return $this->shareManager->newShare()->setSharedWith($id)->setNode($node)
+			->setShareOwner('owner')->setSharedBy('owner')->setToken('share')
+			->setShareType(IShare::TYPE_REMOTE)->setPermissions(1);
+	}
+
+	public function testMarkedRecipientAlongsideLegacySubfolder(): void {
+		$this->identityWrites = true;
+		$share = $this->destinationShare('a@issuer.test/Team@cloud.test:8443');
+		$this->notifications->expects(self::exactly(2))->method('sendRemoteShare')->willReturn(true);
+		$legacy = $this->provider->create($share);
+		$share->setAttributes($share->newAttributes()->setAttribute('federation', 'ocm', true));
+		$id = $this->provider->create($share)->getId();
+		$this->identityWrites = false;
+		$stored = $this->provider->getShareById($id);
+		$this->notifications->expects(self::once())->method('sendPermissionChangeToRecipient')
+			->with('https://cloud.test:8443', $id, 3);
+		$this->provider->update($stored->setPermissions(3)->setAttributes(null));
+		$this->notifications->expects(self::once())->method('sendRemoteUnShare')->with('https://cloud.test:8443', $id);
+		$this->provider->delete($stored);
+		self::assertNull($this->provider->getShareById($legacy->getId())->getAttributes());
+	}
+
+	private function registerAlias(ICloudId $target): void {
+		$resolver = $this->createMock(ICloudIdResolver::class);
+		$resolver->method('isValidCloudId')->willReturnCallback(static fn ($id) => $id === 'alias@other.test');
+		$resolver->method('resolveCloudId')->willReturn($target);
+		$this->cloudIdManager->registerCloudIdResolver($resolver);
+	}
+
+	#[\PHPUnit\Framework\Attributes\TestWith([null])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['ocm'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['ocmInitiator'])]
+	public function testRejectsAliasThatWouldChangeServerOnReload(?string $marker): void {
+		$this->identityWrites = true;
+		$this->registerAlias($this->cloudIdManager->getCloudId('Zoë', 'https://issuer.test/Team@peer.test'));
+		$share = $this->destinationShare('alias@other.test');
+		if ($marker === 'ocmInitiator') {
+			$share->setSharedBy('alias@other.test')->setSharedWith('bob@third.test');
+		}
+		if ($marker !== null) {
+			$share->setAttributes($share->newAttributes()->setAttribute('federation', $marker, true));
+		}
+		$this->notifications->expects(self::never())->method('sendRemoteShare');
+		$this->expectException(GenericShareException::class);
+		$this->provider->create($share);
+	}
+
+	#[\PHPUnit\Framework\Attributes\TestWith([IShare::TYPE_REMOTE, IShare::TYPE_REMOTE_GROUP])]
+	#[\PHPUnit\Framework\Attributes\TestWith([IShare::TYPE_REMOTE_GROUP, IShare::TYPE_REMOTE])]
+	public function testGroupAndUserCannotRepeatAnAlias(int $first, int $second): void {
+		$this->config->method('getAppValue')->willReturn('yes');
+		$this->registerAlias($this->cloudIdManager->resolveCloudId('resolved@registered.test/Team'));
+		$this->notifications->method('sendRemoteShare')->willReturn(true);
+		$share = $this->destinationShare('alias@other.test');
+		$this->provider->create($share->setShareType($first));
+		$this->expectExceptionMessage('already shared');
+		$this->provider->create($share->setSharedWith('alias@other.test')->setShareType($second));
+	}
+
+	public function testMarkedAliasUsesRegisteredSubfolder(): void {
+		$share = $this->destinationShare('alias@other.test');
+		$share->setAttributes($share->newAttributes()->setAttribute('federation', 'ocm', true));
+		$this->registerAlias($this->cloudIdManager->resolveCloudId('resolved@registered.test/Team'));
+		$this->notifications->method('sendRemoteShare')->willReturn(true);
+		$created = $this->provider->create($share);
+		self::assertSame('resolved@registered.test/Team', $created->getSharedWith());
+		$this->notifications->expects(self::once())->method('sendRemoteUnShare')->with('https://registered.test/Team');
+		$this->provider->delete($created);
+	}
+
+	#[\PHPUnit\Framework\Attributes\TestWith(['ocm'])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['ocmInitiator'])]
+	public function testIncompatibleWriteDisabled(string $marker): void {
+		$id = 'a@issuer.test/realm@cloud.test';
+		$share = $this->destinationShare($marker === 'ocm' ? $id : 'bob@third.test');
+		if ($marker === 'ocmInitiator') {
+			$share->setSharedBy($id);
+		}
+		$share->setAttributes($share->newAttributes()->setAttribute('federation', $marker, true));
+		$this->notifications->expects(self::never())->method('sendRemoteShare');
+		$this->expectException(GenericShareException::class);
+		$this->expectExceptionMessage('compatible');
+		$this->provider->create($share);
+	}
+
+	public function testReshareKeepsInitiatorOnReload(): void {
+		$this->identityWrites = true;
+		$this->localUid = 'a@issuer.test/realm@cloud.test';
+		$share = $this->destinationShare('bob@third.test')->setSharedBy($this->localUid);
+		$share->setAttributes($share->newAttributes()->setAttribute('federation', 'ocmInitiator', true));
+		$this->notifications->method('sendRemoteShare')->willReturn(true);
+		$id = $this->provider->create($share)->getId();
+		$this->provider->storeRemoteId($id, '7');
+		$this->identityWrites = false;
+		$this->notifications->expects(self::once())->method('sendPermissionChange')->with('https://cloud.test', '7');
+		$this->notifications->expects(self::once())->method('sendRevokeShare')->with('https://cloud.test', '7');
+		$this->provider->update($this->provider->getShareById($id)->setPermissions(3)->setAttributes(null));
+		$this->provider->delete($this->provider->getShareById($id)->setAttributes(null));
+	}
+
+	public function testRecipientStorageLimitCountsCharacters(): void {
+		$this->identityWrites = true;
+		$id = str_repeat('é', 250) . '@host';
+		$share = $this->destinationShare($id);
+		$share->setAttributes($share->newAttributes()->setAttribute('federation', 'ocm', true));
+		$this->notifications->expects(self::once())->method('sendRemoteShare')->willReturn(true);
+		self::assertSame($id, $this->provider->create($share)->getSharedWith());
+		$this->expectException(GenericShareException::class);
+		$this->provider->create($share->setSharedWith('x' . $id));
+	}
+
+	#[\PHPUnit\Framework\Attributes\TestWith(['user@server.com', false])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['user@SERVER.com', true])]
+	#[\PHPUnit\Framework\Attributes\TestWith(['user@server.com:443', false])]
+	public function testCreateAlreadyShared(string $recipient, bool $marked): void {
 		$share = $this->shareManager->newShare();
 
 		$node = $this->createMock(File::class);
@@ -502,11 +628,12 @@ class FederatedShareProviderTest extends \Test\TestCase {
 
 		$this->provider->create($share);
 
-		try {
-			$this->provider->create($share);
-		} catch (\Exception $e) {
-			$this->assertEquals('Sharing myFile failed, because this item is already shared with the account user@server.com', $e->getMessage());
+		$share->setSharedWith($recipient);
+		if ($marked) {
+			$share->setAttributes($share->newAttributes()->setAttribute('federation', 'ocm', true));
 		}
+		$this->expectExceptionMessage('Sharing myFile failed, because this item is already shared with the account ' . $recipient);
+		$this->provider->create($share);
 	}
 
 	#[\PHPUnit\Framework\Attributes\DataProvider(methodName: 'dataTestUpdate')]

@@ -9,6 +9,7 @@
 namespace OCA\FederatedFileSharing;
 
 use OC\Federation\CloudId;
+use OC\Federation\CloudIdManager;
 use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
 use OCP\HintException;
@@ -41,14 +42,19 @@ class AddressHandler {
 	 * @return array<string> [user, remoteURL]
 	 * @throws HintException
 	 */
-	public function splitUserRemote(string $address): array {
+	public function splitUserRemote(string $address, bool $ocm = false): array {
 		try {
-			$cloudId = $this->cloudIdManager->resolveCloudId($address);
+			$cloudId = $ocm ? self::resolveOcm($this->cloudIdManager, $address) : $this->cloudIdManager->resolveCloudId($address);
 			return [$cloudId->getUser(), $cloudId->getRemote()];
 		} catch (\InvalidArgumentException $e) {
 			$hint = $this->l->t('Invalid Federated Cloud ID');
 			throw new HintException('Invalid Federated Cloud ID', $hint, 0, $e);
 		}
+	}
+
+	public static function resolveOcm(ICloudIdManager $manager, string $address): ICloudId {
+		$registered = $manager instanceof CloudIdManager ? $manager->resolveWithRegisteredResolver($address) : null;
+		return $registered ?? CloudId::fromOcm($address);
 	}
 
 	public function requiresOcmParser(ICloudId $identity): bool {
@@ -75,16 +81,32 @@ class AddressHandler {
 	 * @return bool true if both users and servers are the same
 	 */
 	public function compareAddresses(string $user1, string $server1, string $user2, string $server2): bool {
-		$normalizedServer1 = strtolower($this->removeProtocolFromUrl($server1));
-		$normalizedServer2 = strtolower($this->removeProtocolFromUrl($server2));
-
-		if (rtrim($normalizedServer1, '/') !== rtrim($normalizedServer2, '/')) {
+		if (!self::sameServer($server1, $server2, true)) {
 			return false;
 		}
 
 		$user1 = $this->userManager->getUserNameFromLoginName($user1);
 		$user2 = $this->userManager->getUserNameFromLoginName($user2);
 		return $user1 === $user2;
+	}
+
+	public static function sameServer(string $first, string $second, bool $ignoreScheme = false): bool {
+		$normalize = static function (string $url) use ($ignoreScheme): array {
+			$parts = parse_url(str_contains($url, '://') ? $url : 'https://' . $url);
+			if (!isset($parts['host'])) {
+				return [$url];
+			}
+			$parts['host'] = strtolower($parts['host']);
+			if (($parts['scheme'] ?? null) === 'https' && ($parts['port'] ?? null) === 443) {
+				unset($parts['port']);
+			}
+			if ($ignoreScheme) {
+				unset($parts['scheme']);
+			}
+			$parts['path'] = rtrim($parts['path'] ?? '', '/');
+			return $parts;
+		};
+		return $normalize($first) === $normalize($second);
 	}
 
 	/**

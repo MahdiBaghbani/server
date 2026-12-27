@@ -111,6 +111,8 @@ class FederatedShareProviderReshareRemoteTest extends \Test\TestCase {
 		yield 'legacy label' => ['Jane Doe', $remote, false, true];
 		yield 'legacy path' => ['a', 'source.example/team@other.example', false, true];
 		yield 'nested' => ['a@source.example/team', $remote, true, true];
+		yield 'marked recipient' => ['a@source.example/team', $remote, true, true, 5, '10', 'bob@destination.test'];
+		yield 'ambiguous recipient' => ['jane', $remote, true, false, 5, '10', 'bob@issuer.test/path@destination.test'];
 		yield 'incompatible subfolder' => ['Zoë', 'other.example/Team', true, false];
 		yield 'nested write disabled' => ['a@source.example/team', $remote, false, false, 5, 'abc-12'];
 		yield 'unicode write disabled' => ['Zoë', $remote, false, false];
@@ -122,7 +124,7 @@ class FederatedShareProviderReshareRemoteTest extends \Test\TestCase {
 
 	#[Group('DB')]
 	#[DataProvider('storedOwners')]
-	public function testStoredOwner(string $owner, string $server, bool $writes, bool $allowed, int $length = 5, string $remoteId = '10'): void {
+	public function testStoredOwner(string $owner, string $server, bool $writes, bool $allowed, int $length = 5, string $remoteId = '10', ?string $recipient = null): void {
 		$db = Server::get(IDBConnection::class);
 		$ids = new CloudIdManager($this->createMock(ICacheFactory::class), $this->createMock(IEventDispatcher::class),
 			$this->createMock(IContactsManager::class), $this->createMock(IURLGenerator::class), $this->userManager);
@@ -169,6 +171,9 @@ class FederatedShareProviderReshareRemoteTest extends \Test\TestCase {
 			$share->setNode($node)->setSharedWith('bob@destination.test')->setShareOwner('alice')
 				->setSharedBy(str_repeat('a', $length))->setShareType(IShare::TYPE_REMOTE)
 				->setToken('outgoing')->setPermissions(Constants::PERMISSION_READ);
+			if ($recipient !== null) {
+				$share->setSharedWith($recipient)->setAttributes($share->newAttributes()->setAttribute('federation', 'ocm', true));
+			}
 			if ($remoteId === '') {
 				$this->notifications->expects($this->never())->method('requestReShare');
 				$this->notifications->expects($this->once())->method('sendRemoteShare')->willReturn(true);
@@ -194,6 +199,9 @@ class FederatedShareProviderReshareRemoteTest extends \Test\TestCase {
 			$id = $provider->create($share)->getId();
 			$writes = false;
 			$reloaded = $provider->getShareById($id);
+			if ($recipient !== null) {
+				self::assertTrue($reloaded->getAttributes()?->getAttribute('federation', 'ocm'));
+			}
 			self::assertSame($owner . '@' . $server, $reloaded->getShareOwner());
 			$this->notifications->expects($this->once())->method('sendPermissionChange')->with($remote, '20', 'reshared', 3);
 			$this->notifications->expects($this->once())->method('sendRevokeShare')->with($remote, '20', 'reshared');
@@ -222,6 +230,7 @@ class FederatedShareProviderReshareRemoteTest extends \Test\TestCase {
 	 * The expected outcome is, that Alice sends a request to Jane to share the folder with Bob.
 	 */
 	public function testCreateRemoteOwner(): void {
+		$this->tokenHandler->method('generateToken')->willReturn('outgoing');
 		$permissions = Constants::PERMISSION_READ | Constants::PERMISSION_CREATE | Constants::PERMISSION_UPDATE | Constants::PERMISSION_DELETE;
 
 		// the shared node is the root of the federated share mounted for alice
@@ -240,7 +249,7 @@ class FederatedShareProviderReshareRemoteTest extends \Test\TestCase {
 		$node->method('getMountPoint')->willReturn($mount);
 
 		/*
-		 * Mocks getSharedWith ($alreadyShared and $alreadySharedGroup).
+		 * Mocks getSharesByPath.
 		 * The share we are going to create does not already exist.
 		 */
 		$expr1 = $this->createMock(IExpressionBuilder::class);
@@ -253,7 +262,7 @@ class FederatedShareProviderReshareRemoteTest extends \Test\TestCase {
 		$qb1 = $this->createMock(IQueryBuilder::class);
 		$qb1->method('select')->willReturnSelf();
 		$qb1->method('from')->willReturnSelf();
-		$qb1->method('where')->willReturnSelf();
+		$qb1->method('andWhere')->willReturnSelf();
 		$qb1->method('expr')->willReturn($expr1);
 		$qb1->method('createNamedParameter')->willReturn('');
 		$qb1->method('executeQuery')->willReturn($result1);
@@ -387,21 +396,7 @@ class FederatedShareProviderReshareRemoteTest extends \Test\TestCase {
 		$qb6->method('createNamedParameter')->willReturn('');
 		$qb6->method('executeQuery')->willReturn($result6);
 
-		$queryBuilderMatcher = $this->exactly(7);
-		$this->connection
-			->expects($queryBuilderMatcher)
-			->method('getQueryBuilder')
-			->willReturnCallback(function () use ($queryBuilderMatcher, $qb1, $qb2, $qb3, $qb4, $qb5, $qb6) {
-				return match ($queryBuilderMatcher->numberOfInvocations()) {
-					1, 2 => $qb1,
-					3 => $qb2,
-					4 => $qb3,
-					5 => $qb4,
-					6 => $qb5,
-					7 => $qb6,
-					default => throw new LogicException('Unexpected number of invocations for getQueryBuilder')
-				};
-			});
+		$this->connection->method('getQueryBuilder')->willReturn($qb1, $qb2, $qb3, $qb4, $qb5, $qb6);
 
 		// the cloud id for the recipient
 		$this->cloudIdManager->method('resolveCloudId')

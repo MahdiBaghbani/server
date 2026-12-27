@@ -412,10 +412,10 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 		$this->verifyShare($share, $token);
 		$this->executeAcceptShare($share);
 
-		if ($share->getShareOwner() !== $share->getSharedBy()
-			&& !$this->userManager->userExists($share->getSharedBy())) {
+		if ($share->getAttributes()?->getAttribute('federation', 'ocmInitiator') === true
+			|| ($share->getShareOwner() !== $share->getSharedBy() && !$this->userManager->userExists($share->getSharedBy()))) {
 			// only if share was initiated from another instance
-			[, $remote] = $this->addressHandler->splitUserRemote($share->getSharedBy());
+			$remote = $this->initiatorRemote($share);
 			$remoteId = $this->federatedShareProvider->getRemoteId($share);
 			$notification = $this->cloudFederationFactory->getCloudFederationNotification();
 			$notification->setMessage(
@@ -483,8 +483,9 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 
 		$this->verifyShare($share, $token);
 
-		if ($share->getShareOwner() !== $share->getSharedBy()) {
-			[, $remote] = $this->addressHandler->splitUserRemote($share->getSharedBy());
+		if ($share->getAttributes()?->getAttribute('federation', 'ocmInitiator') === true
+			|| $share->getShareOwner() !== $share->getSharedBy()) {
+			$remote = $this->initiatorRemote($share);
 			$remoteId = $this->federatedShareProvider->getRemoteId($share);
 			$notification = $this->cloudFederationFactory->getCloudFederationNotification();
 			$notification->setMessage(
@@ -502,6 +503,11 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 		$this->executeDeclineShare($share);
 
 		return [];
+	}
+
+	private function initiatorRemote(IShare $share): string {
+		$marked = $share->getAttributes()?->getAttribute('federation', 'ocmInitiator') === true;
+		return $this->addressHandler->splitUserRemote($share->getSharedBy(), $marked)[1];
 	}
 
 	/**
@@ -659,6 +665,8 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 		// check if re-sharing is allowed
 		if ($share->getPermissions() & Constants::PERMISSION_SHARE) {
 			// the recipient of the initial share is now the initiator for the re-share
+			$marked = $share->getAttributes()?->getAttribute('federation', 'ocm') === true;
+			$share->setAttributes($marked ? $share->newAttributes()->setAttribute('federation', 'ocmInitiator', true) : null);
 			$share->setSharedBy($share->getSharedWith());
 			$share->setSharedWith($shareWith);
 			$result = $this->federatedShareProvider->create($share);
@@ -811,6 +819,13 @@ class CloudFederationProviderFiles implements ISignedCloudFederationProvider, IS
 		// if uid_owner is a local account, the request comes from the recipient
 		// if not, request comes from the instance that owns the share and recipient is the re-sharer
 		if ($this->userManager->get($share->getShareOwner()) !== null) {
+			if ($share->getAttributes()?->getAttribute('federation', 'ocm') === true) {
+				$recipient = AddressHandler::resolveOcm($this->cloudIdManager, $share->getSharedWith());
+				if ($this->addressHandler->requiresOcmParser($recipient)) {
+					// Leave room for the full authority in the legacy 255-byte ID.
+					return $this->cloudIdManager->getCloudId('_', $recipient->getRemote())->getId();
+				}
+			}
 			return $share->getSharedWith();
 		}
 		if ($share->getAttributes()?->getAttribute('federation', 'ocmOwner') === true) {

@@ -8,6 +8,7 @@
 
 namespace OCA\FederatedFileSharing;
 
+use OC\Federation\CloudFederationFactory;
 use OC\ServerNotAvailableException;
 use OCA\FederatedFileSharing\Events\FederatedShareAddedEvent;
 use OCA\FederatedFileSharing\OCM\StandardNotifier;
@@ -17,6 +18,7 @@ use OCP\Constants;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\Federation\ICloudFederationFactory;
 use OCP\Federation\ICloudFederationProviderManager;
+use OCP\Federation\ICloudId;
 use OCP\HintException;
 use OCP\Http\Client\IClientService;
 use OCP\OCS\IDiscoveryService;
@@ -42,7 +44,7 @@ class Notifications {
 	 * send server-to-server share to remote server
 	 *
 	 * @param string $token
-	 * @param string $shareWith
+	 * @param string|ICloudId $shareWith
 	 * @param string $name
 	 * @param string $remoteId
 	 * @param string $owner
@@ -56,20 +58,32 @@ class Notifications {
 	 * @throws ServerNotAvailableException
 	 */
 	public function sendRemoteShare($token, $shareWith, $name, $remoteId, $owner, $ownerFederatedId, $sharedBy, $sharedByFederatedId, $shareType, int $permissions) {
-		[$user, $remote] = $this->addressHandler->splitUserRemote($shareWith);
-
-		if ($user && $remote) {
-			$local = $this->addressHandler->generateRemoteURL();
-
+		if ($shareWith instanceof ICloudId && !$this->cloudFederationFactory instanceof CloudFederationFactory) {
+			if ($this->addressHandler->requiresOcmParser($shareWith)) {
+				return false;
+			}
+			$shareWith = $shareWith->getId();
+		}
+		if ($shareWith instanceof ICloudId) {
+			$user = $shareWith->getUser();
+			$remote = $shareWith->getRemote();
+			$ocmShareWith = $shareWith;
+			$shareWith = $shareWith->getId();
+		} else {
+			[$user, $remote] = $this->addressHandler->splitUserRemote($shareWith);
 			// A later @ can make an explicit scheme part of the user ID.
 			$preserveScheme = str_starts_with($shareWith, $user . '@https://') && str_contains($remote, '@');
 			$server = str_starts_with($remote, 'https://') && !$preserveScheme
 				? $this->addressHandler->removeProtocolFromUrl($remote)
 				: $remote;
+			$ocmShareWith = $user . '@' . $server;
+		}
 
+		if ($ocmShareWith instanceof ICloudId || ($user && $remote)) {
+			$local = $this->addressHandler->generateRemoteURL();
 			$fields = [
 				'shareWith' => $user,
-				'ocmShareWith' => $user . '@' . $server,
+				'ocmShareWith' => $ocmShareWith,
 				'token' => $token,
 				'name' => $name,
 				'remoteId' => $remoteId,

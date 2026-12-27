@@ -14,6 +14,7 @@ use OCP\OCM\Permissions;
 use OCP\Share\IShare;
 
 class CloudFederationShare implements ICloudFederationShare {
+	private ?ICloudId $recipient = null;
 	/** @var array{ICloudId, ICloudId}|null */
 	private ?array $incomingIdentities = null;
 	private $share = [
@@ -35,7 +36,7 @@ class CloudFederationShare implements ICloudFederationShare {
 	/**
 	 * get a CloudFederationShare Object to prepare a share you want to send
 	 *
-	 * @param string $shareWith
+	 * @param string|ICloudId $shareWith
 	 * @param string $name resource name (e.g. document.odt)
 	 * @param string|null $description share description (optional)
 	 * @param string $providerId resource UID on the provider side
@@ -65,6 +66,10 @@ class CloudFederationShare implements ICloudFederationShare {
 		$webdavUri = '',
 		int $permissions = Constants::PERMISSION_READ,
 	) {
+		if ($shareWith instanceof ICloudId) {
+			$this->recipient = $shareWith;
+			$shareWith = $shareWith->getId();
+		}
 		$this->setShareWith($shareWith);
 		$this->setResourceName($name);
 		$this->setDescription($description);
@@ -106,7 +111,14 @@ class CloudFederationShare implements ICloudFederationShare {
 	 */
 	#[\Override]
 	public function setShareWith($user) {
+		if ($this->recipient?->getId() !== $user) {
+			$this->recipient = null;
+		}
 		$this->share['shareWith'] = $user;
+	}
+
+	public function getRecipient(): ?ICloudId {
+		return $this->recipient;
 	}
 
 	/**

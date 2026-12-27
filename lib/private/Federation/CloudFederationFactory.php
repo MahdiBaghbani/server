@@ -51,12 +51,8 @@ class CloudFederationFactory implements ICloudFederationFactory {
 		$useProtocolObject = false;
 		$remoteDomain = null;
 
-		if ($shareWith instanceof ICloudId) {
-			$cloudId = $shareWith;
-			$shareWith = $cloudId->getId();
-		}
 		try {
-			$cloudId ??= $this->cloudIdManager->resolveCloudId($shareWith);
+			$cloudId = $shareWith instanceof ICloudId ? $shareWith : $this->cloudIdManager->resolveCloudId($shareWith);
 			$remoteDomain = $cloudId->getRemote();
 
 			try {
